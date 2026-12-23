@@ -21,6 +21,18 @@ type Operation interface {
 	isOperation(_ asn1.ChoiceOf[operationAlts])
 }
 
+// Request is an LDAP [Operation] sent by a client to a server.
+type Request interface {
+	Operation
+	isRequest()
+}
+
+// Response is an LDAP [Operation] sent by a server to a client.
+type Response interface {
+	Operation
+	isResponse()
+}
+
 // BindRequest initiates authentication on an LDAP session (RFC 4511,
 // section 4.2).
 type BindRequest struct {
@@ -285,3 +297,26 @@ func (AbandonRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
 func (*ExtendedRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
 func (*ExtendedResponse) isOperation(asn1.ChoiceOf[operationAlts])      {}
 func (*IntermediateResponse) isOperation(asn1.ChoiceOf[operationAlts])  {}
+
+func (*BindRequest) isRequest()     {}
+func (*UnbindRequest) isRequest()   {}
+func (*SearchRequest) isRequest()   {}
+func (*ModifyRequest) isRequest()   {}
+func (*AddRequest) isRequest()      {}
+func (DelRequest) isRequest()       {}
+func (*ModifyDNRequest) isRequest() {}
+func (*CompareRequest) isRequest()  {}
+func (AbandonRequest) isRequest()   {}
+func (*ExtendedRequest) isRequest() {}
+
+func (*BindResponse) isResponse()          {}
+func (*SearchResultEntry) isResponse()     {}
+func (*SearchResultDone) isResponse()      {}
+func (SearchResultReference) isResponse()  {}
+func (*ModifyResponse) isResponse()        {}
+func (*AddResponse) isResponse()           {}
+func (*DelResponse) isResponse()           {}
+func (*ModifyDNResponse) isResponse()      {}
+func (*CompareResponse) isResponse()       {}
+func (*ExtendedResponse) isResponse()      {}
+func (*IntermediateResponse) isResponse()  {}
