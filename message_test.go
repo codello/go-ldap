@@ -9,6 +9,7 @@ import (
 
 	"codello.dev/asn1/ber"
 	"codello.dev/ldap"
+	"codello.dev/ldap/filter"
 )
 
 func mustHex(t *testing.T, s string) []byte {
@@ -120,6 +121,163 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 			},
 			// Standard OpenLDAP UnbindRequest.
 			wire: "30 05 02 01 02 42 00",
+		},
+		"SearchRequestRootDSE": {
+			msg: ldap.Message{
+				ID: 1,
+				Op: &ldap.SearchRequest{
+					BaseObject:   "",
+					Scope:        ldap.ScopeBaseObject,
+					DerefAliases: ldap.DerefNever,
+					Filter:       filter.Present("objectClass"),
+					Attributes:   []string{"+"},
+				},
+			},
+			wire: "30 28 02 01 01 63 23" +
+				" 04 00" +
+				" 0a 01 00" +
+				" 0a 01 00" +
+				" 02 01 00" +
+				" 02 01 00" +
+				" 01 01 00" +
+				" 87 0b 6f626a656374436c617373" +
+				" 30 03 04 01 2b",
+		},
+		"SearchResultEntry": {
+			msg: ldap.Message{
+				ID: 1,
+				Op: &ldap.SearchResultEntry{
+					ObjectName: "cn=a",
+					Attributes: []ldap.PartialAttribute{
+						{Type: "cn", Values: [][]byte{[]byte("a"), []byte("b")}},
+						{Type: "sn", Values: [][]byte{}},
+					},
+				},
+			},
+			wire: "30 23 02 01 01 64 1e" +
+				" 04 04 636e3d61" +
+				" 30 16" +
+				" 30 0c 04 02 636e 31 06 04 01 61 04 01 62" +
+				" 30 06 04 02 736e 31 00",
+		},
+		"SearchResultReference": {
+			msg: ldap.Message{
+				ID: 1,
+				Op: ldap.SearchResultReference{"ldap://a"},
+			},
+			wire: "30 0f 02 01 01 73 0a 04 08 6c6461703a2f2f61",
+		},
+		"SearchResultDone": {
+			msg: ldap.Message{
+				ID: 1,
+				Op: &ldap.SearchResultDone{Code: ldap.ResultSuccess},
+			},
+			wire: "30 0c 02 01 01 65 07 0a 01 00 04 00 04 00",
+		},
+		"ModifyRequest": {
+			msg: ldap.Message{
+				ID: 2,
+				Op: &ldap.ModifyRequest{
+					Object: "cn=a",
+					Changes: []ldap.ModifyChange{
+						{
+							Operation:    ldap.ModifyReplace,
+							Modification: ldap.PartialAttribute{Type: "sn", Values: [][]byte{[]byte("x")}},
+						},
+					},
+				},
+			},
+			wire: "30 1d 02 01 02 66 18" +
+				" 04 04 636e3d61" +
+				" 30 10 30 0e 0a 01 02 30 09 04 02 736e 31 03 04 01 78",
+		},
+		"ModifyResponse": {
+			msg: ldap.Message{
+				ID: 2,
+				Op: &ldap.ModifyResponse{Code: ldap.ResultSuccess},
+			},
+			wire: "30 0c 02 01 02 67 07 0a 01 00 04 00 04 00",
+		},
+		"AddRequest": {
+			msg: ldap.Message{
+				ID: 3,
+				Op: &ldap.AddRequest{
+					Entry: "cn=a",
+					Attributes: []ldap.Attribute{
+						{Type: "cn", Values: [][]byte{[]byte("a")}},
+					},
+				},
+			},
+			wire: "30 18 02 01 03 68 13" +
+				" 04 04 636e3d61" +
+				" 30 0b 30 09 04 02 636e 31 03 04 01 61",
+		},
+		"AddResponse": {
+			msg: ldap.Message{
+				ID: 3,
+				Op: &ldap.AddResponse{Code: ldap.ResultSuccess},
+			},
+			wire: "30 0c 02 01 03 69 07 0a 01 00 04 00 04 00",
+		},
+		"DelRequest": {
+			msg: ldap.Message{
+				ID: 4,
+				Op: ldap.DelRequest("cn=a"),
+			},
+			wire: "30 09 02 01 04 4a 04 636e3d61",
+		},
+		"DelResponse": {
+			msg: ldap.Message{
+				ID: 4,
+				Op: &ldap.DelResponse{Code: ldap.ResultSuccess},
+			},
+			wire: "30 0c 02 01 04 6b 07 0a 01 00 04 00 04 00",
+		},
+		"ModifyDNRequest": {
+			msg: ldap.Message{
+				ID: 5,
+				Op: &ldap.ModifyDNRequest{
+					Entry:        "cn=a",
+					NewRDN:       "cn=b",
+					DeleteOldRDN: true,
+				},
+			},
+			wire: "30 14 02 01 05 6c 0f 04 04 636e3d61 04 04 636e3d62 01 01 ff",
+		},
+		"ModifyDNRequestWithSuperior": {
+			msg: ldap.Message{
+				ID: 6,
+				Op: &ldap.ModifyDNRequest{
+					Entry:       "cn=a",
+					NewRDN:      "cn=b",
+					NewSuperior: new(ldap.DN("ou=x")),
+				},
+			},
+			wire: "30 1a 02 01 06 6c 15 04 04 636e3d61 04 04 636e3d62 01 01 00 80 04 6f753d78",
+		},
+		"ModifyDNResponse": {
+			msg: ldap.Message{
+				ID: 6,
+				Op: &ldap.ModifyDNResponse{Code: ldap.ResultSuccess},
+			},
+			wire: "30 0c 02 01 06 6d 07 0a 01 00 04 00 04 00",
+		},
+		"CompareRequest": {
+			msg: ldap.Message{
+				ID: 7,
+				Op: &ldap.CompareRequest{
+					Entry: "cn=a",
+					AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
+				},
+			},
+			wire: "30 14 02 01 07 6e 0f 04 04 636e3d61 30 07 04 02 636e 04 01 61",
+		},
+		"CompareResponse": {
+			msg: ldap.Message{
+				ID: 7,
+				Op: &ldap.CompareResponse{Code: ldap.ResultCompareTrue},
+			},
+			wire: "30 0c 02 01 07 6f 07 0a 01 06 04 00 04 00",
 		},
 		"AbandonRequest": {
 			msg: ldap.Message{

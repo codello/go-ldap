@@ -1,6 +1,11 @@
 package ldap
 
-import "codello.dev/asn1"
+import (
+	"strconv"
+
+	"codello.dev/asn1"
+	"codello.dev/ldap/filter"
+)
 
 // Message is an LDAP protocol data unit (LDAPMessage in RFC 4511,
 // section 4.1.1).
@@ -52,6 +57,187 @@ type BindResponse struct {
 // UnbindRequest terminates an LDAP session (RFC 4511, section 4.3).
 type UnbindRequest struct{}
 
+// SearchScope specifies the portion of the directory tree searched by a
+// [SearchRequest] (RFC 4511, section 4.5.1.2).
+type SearchScope int
+
+// SearchScope values defined in RFC 4511, section 4.5.1.2.
+const (
+	ScopeBaseObject   SearchScope = 0
+	ScopeSingleLevel  SearchScope = 1
+	ScopeWholeSubtree SearchScope = 2
+)
+
+// String returns the RFC 4511 name of s, or "SearchScope(n)" for unknown
+// values.
+func (s SearchScope) String() string {
+	switch s {
+	case ScopeBaseObject:
+		return "baseObject"
+	case ScopeSingleLevel:
+		return "singleLevel"
+	case ScopeWholeSubtree:
+		return "wholeSubtree"
+	default:
+		return "SearchScope(" + strconv.Itoa(int(s)) + ")"
+	}
+}
+
+// DerefAliases specifies how aliases are dereferenced during a [SearchRequest]
+// (RFC 4511, section 4.5.1.3).
+type DerefAliases int
+
+// DerefAliases values defined in RFC 4511, section 4.5.1.3.
+const (
+	DerefNever          DerefAliases = 0
+	DerefInSearching    DerefAliases = 1
+	DerefFindingBaseObj DerefAliases = 2
+	DerefAlways         DerefAliases = 3
+)
+
+// String returns the RFC 4511 name of d, or "DerefAliases(n)" for unknown
+// values.
+func (d DerefAliases) String() string {
+	switch d {
+	case DerefNever:
+		return "neverDerefAliases"
+	case DerefInSearching:
+		return "derefInSearching"
+	case DerefFindingBaseObj:
+		return "derefFindingBaseObj"
+	case DerefAlways:
+		return "derefAlways"
+	default:
+		return "DerefAliases(" + strconv.Itoa(int(d)) + ")"
+	}
+}
+
+// SearchRequest requests entries matching a search filter (RFC 4511,
+// section 4.5.1).
+type SearchRequest struct {
+	BaseObject   DN
+	Scope        SearchScope
+	DerefAliases DerefAliases
+	SizeLimit    uint32
+	TimeLimit    uint32
+	TypesOnly    bool
+	Filter       filter.Filter
+	Attributes   []string
+}
+
+// SearchResultEntry carries a single entry matched by a [SearchRequest]
+// (RFC 4511, section 4.5.2).
+type SearchResultEntry struct {
+	ObjectName DN
+	Attributes []PartialAttribute
+}
+
+// SearchResultDone marks the end of responses to a [SearchRequest] (RFC 4511,
+// section 4.5.2).
+type SearchResultDone struct {
+	Result
+}
+
+// SearchResultReference carries referral URIs for an unexplored area of a
+// [SearchRequest] (RFC 4511, section 4.5.3). It must contain at least one URI.
+type SearchResultReference []URI
+
+// ModifyOperation specifies the kind of attribute change in a [ModifyChange]
+// (RFC 4511, section 4.6).
+type ModifyOperation int
+
+// ModifyOperation values defined in RFC 4511, section 4.6.
+const (
+	ModifyAdd     ModifyOperation = 0
+	ModifyDelete  ModifyOperation = 1
+	ModifyReplace ModifyOperation = 2
+)
+
+// String returns the RFC 4511 name of op, or "ModifyOperation(n)" for unknown
+// values.
+func (op ModifyOperation) String() string {
+	switch op {
+	case ModifyAdd:
+		return "add"
+	case ModifyDelete:
+		return "delete"
+	case ModifyReplace:
+		return "replace"
+	default:
+		return "ModifyOperation(" + strconv.Itoa(int(op)) + ")"
+	}
+}
+
+// ModifyChange is a single attribute modification in a [ModifyRequest]
+// (RFC 4511, section 4.6).
+type ModifyChange struct {
+	Operation    ModifyOperation
+	Modification PartialAttribute
+}
+
+// ModifyRequest modifies an existing entry in the directory (RFC 4511,
+// section 4.6).
+type ModifyRequest struct {
+	Object  DN
+	Changes []ModifyChange
+}
+
+// ModifyResponse is the server response to a [ModifyRequest] (RFC 4511,
+// section 4.6).
+type ModifyResponse struct {
+	Result
+}
+
+// AddRequest adds a new entry to the directory (RFC 4511, section 4.7).
+type AddRequest struct {
+	Entry      DN
+	Attributes []Attribute
+}
+
+// AddResponse is the server response to an [AddRequest] (RFC 4511,
+// section 4.7).
+type AddResponse struct {
+	Result
+}
+
+// DelRequest deletes the named leaf entry from the directory (RFC 4511,
+// section 4.8).
+type DelRequest DN
+
+// DelResponse is the server response to a [DelRequest] (RFC 4511,
+// section 4.8).
+type DelResponse struct {
+	Result
+}
+
+// ModifyDNRequest renames or moves an entry in the directory (RFC 4511,
+// section 4.9).
+type ModifyDNRequest struct {
+	Entry        DN
+	NewRDN       RDN
+	DeleteOldRDN bool
+	NewSuperior  *DN
+}
+
+// ModifyDNResponse is the server response to a [ModifyDNRequest] (RFC 4511,
+// section 4.9).
+type ModifyDNResponse struct {
+	Result
+}
+
+// CompareRequest tests whether an entry contains a given attribute value
+// (RFC 4511, section 4.10).
+type CompareRequest struct {
+	Entry DN
+	AVA   AttributeValueAssertion
+}
+
+// CompareResponse is the server response to a [CompareRequest] (RFC 4511,
+// section 4.10).
+type CompareResponse struct {
+	Result
+}
+
 // AbandonRequest cancels an in-progress operation identified by its [MessageID]
 // (RFC 4511, section 4.11).
 type AbandonRequest MessageID
@@ -78,10 +264,24 @@ type IntermediateResponse struct {
 	Value []byte
 }
 
-func (*BindRequest) isOperation(asn1.ChoiceOf[operationAlts])          {}
-func (*BindResponse) isOperation(asn1.ChoiceOf[operationAlts])         {}
-func (*UnbindRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
-func (AbandonRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
-func (*ExtendedRequest) isOperation(asn1.ChoiceOf[operationAlts])      {}
-func (*ExtendedResponse) isOperation(asn1.ChoiceOf[operationAlts])     {}
-func (*IntermediateResponse) isOperation(asn1.ChoiceOf[operationAlts]) {}
+func (*BindRequest) isOperation(asn1.ChoiceOf[operationAlts])           {}
+func (*BindResponse) isOperation(asn1.ChoiceOf[operationAlts])          {}
+func (*UnbindRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
+func (*SearchRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
+func (*SearchResultEntry) isOperation(asn1.ChoiceOf[operationAlts])     {}
+func (*SearchResultDone) isOperation(asn1.ChoiceOf[operationAlts])      {}
+func (SearchResultReference) isOperation(asn1.ChoiceOf[operationAlts])  {}
+func (*ModifyRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
+func (*ModifyResponse) isOperation(asn1.ChoiceOf[operationAlts])        {}
+func (*AddRequest) isOperation(asn1.ChoiceOf[operationAlts])            {}
+func (*AddResponse) isOperation(asn1.ChoiceOf[operationAlts])           {}
+func (DelRequest) isOperation(asn1.ChoiceOf[operationAlts])             {}
+func (*DelResponse) isOperation(asn1.ChoiceOf[operationAlts])           {}
+func (*ModifyDNRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
+func (*ModifyDNResponse) isOperation(asn1.ChoiceOf[operationAlts])      {}
+func (*CompareRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
+func (*CompareResponse) isOperation(asn1.ChoiceOf[operationAlts])       {}
+func (AbandonRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
+func (*ExtendedRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
+func (*ExtendedResponse) isOperation(asn1.ChoiceOf[operationAlts])      {}
+func (*IntermediateResponse) isOperation(asn1.ChoiceOf[operationAlts])  {}

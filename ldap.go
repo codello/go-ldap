@@ -31,6 +31,10 @@ type MessageID uint32
 // section 4.1.3). A DN value can hold text that is not syntactically valid.
 type DN string
 
+// RDN is a Relative Distinguished Name in RFC 4514 string form
+// (RelativeLDAPDN in RFC 4511, section 4.1.3).
+type RDN string
+
 // OID is an Object Identifier in dotted numeric string form (LDAPOID in
 // RFC 4511, section 4.1.2).
 type OID string
@@ -79,4 +83,25 @@ type Control struct {
 	Type        OID
 	Criticality bool
 	Value       []byte
+}
+
+// PartialAttribute holds an attribute description and zero or more values
+// (RFC 4511, section 4.1.7).
+type PartialAttribute struct {
+	Type   string
+	Values [][]byte
+}
+
+// Attribute holds an attribute description and at least one value (RFC 4511,
+// section 4.1.7).
+type Attribute struct {
+	Type   string
+	Values [][]byte
+}
+
+// AttributeValueAssertion asserts that an attribute has a specific value
+// (RFC 4511, section 4.1.6).
+type AttributeValueAssertion struct {
+	Attribute string
+	Value     []byte
 }

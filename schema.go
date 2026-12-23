@@ -4,20 +4,35 @@ import (
 	"math"
 
 	"codello.dev/asn1"
+	"codello.dev/ldap/filter"
 )
 
-// ldapStringSchema is the asn1.Schema of an LDAPString.
+// ldapStringSchema is the ASN.1 schema of an LDAPString.
 var ldapStringSchema = &asn1.Schema{Name: "LDAPString", Builtin: asn1.BuiltinOctetString}
 
 // operationAlts defines the ASN.1 CHOICE alternatives for [Operation].
 type operationAlts struct {
 	asn1.Choice
-	BindRequest      *BindRequest
-	BindResponse     *BindResponse
-	UnbindRequest    *UnbindRequest
-	AbandonRequest   *AbandonRequest
-	ExtendedRequest  *ExtendedRequest
-	ExtendedResponse *ExtendedResponse
+	BindRequest           *BindRequest
+	BindResponse          *BindResponse
+	UnbindRequest         *UnbindRequest
+	SearchRequest         *SearchRequest
+	SearchResultEntry     *SearchResultEntry
+	SearchResultDone      *SearchResultDone
+	SearchResultReference SearchResultReference
+	ModifyRequest         *ModifyRequest
+	ModifyResponse        *ModifyResponse
+	AddRequest            *AddRequest
+	AddResponse           *AddResponse
+	DelRequest            *DelRequest
+	DelResponse           *DelResponse
+	ModifyDNRequest       *ModifyDNRequest
+	ModifyDNResponse      *ModifyDNResponse
+	CompareRequest        *CompareRequest
+	CompareResponse       *CompareResponse
+	AbandonRequest        *AbandonRequest
+	ExtendedRequest       *ExtendedRequest
+	ExtendedResponse      *ExtendedResponse
 	asn1.Extensible
 	IntermediateResponse *IntermediateResponse
 }
@@ -74,6 +89,11 @@ func (DN) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
+func (RDN) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{Name: "RelativeLDAPDN", Builtin: asn1.BuiltinOctetString}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
 func (OID) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{Name: "LDAPOID", Builtin: asn1.BuiltinOctetString}
 }
@@ -92,6 +112,66 @@ func (Control) ASN1Schema() *asn1.Schema {
 			{Name: "controlType", Schema: asn1.ComponentSchema[OID]()},
 			{Name: "criticality", Schema: asn1.ComponentSchema[bool](), Default: false},
 			{Name: "controlValue", Schema: asn1.ComponentSchema[[]byte](), Optional: true},
+		},
+		Extensible: true,
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (PartialAttribute) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:    "PartialAttribute",
+		Builtin: asn1.BuiltinSequence,
+		Components: []asn1.Component{
+			{Name: "type", Schema: ldapStringSchema},
+			{
+				Name: "vals",
+				Schema: &asn1.Schema{
+					Builtin: asn1.BuiltinSetOf,
+					Elem: &asn1.Component{
+						Name:   "value",
+						Schema: asn1.ComponentSchema[[]byte](),
+					},
+				},
+			},
+		},
+		Extensible: true,
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (Attribute) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:    "Attribute",
+		Builtin: asn1.BuiltinSequence,
+		Components: []asn1.Component{
+			{Name: "type", Schema: ldapStringSchema},
+			{
+				Name: "vals",
+				Schema: &asn1.Schema{
+					Builtin: asn1.BuiltinSetOf,
+					Constraints: &asn1.Constraints{
+						Size: asn1.Bounds{Lower: 1},
+					},
+					Elem: &asn1.Component{
+						Name:   "value",
+						Schema: asn1.ComponentSchema[[]byte](),
+					},
+				},
+			},
+		},
+		Extensible: true,
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (AttributeValueAssertion) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:    "AttributeValueAssertion",
+		Builtin: asn1.BuiltinSequence,
+		Components: []asn1.Component{
+			{Name: "attributeDesc", Schema: ldapStringSchema},
+			{Name: "assertionValue", Schema: asn1.ComponentSchema[[]byte]()},
 		},
 		Extensible: true,
 	}
@@ -149,37 +229,30 @@ func (ResultCode) ASN1Schema() *asn1.Schema {
 // ASN1Schema implements [asn1.SchemaDefiner].
 func (Result) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
-		Name:       "LDAPResult",
-		Builtin:    asn1.BuiltinSequence,
-		Components: resultComponents(),
-		Extensible: true,
-	}
-}
-
-// resultComponents returns the root ASN.1 components of LDAPResult (RFC 4511,
-// section 4.1.9), shared by [Result] and responses with COMPONENTS OF
-// LDAPResult.
-func resultComponents() []asn1.Component {
-	return []asn1.Component{
-		{Name: "resultCode", Schema: asn1.ComponentSchema[ResultCode]()},
-		{Name: "matchedDN", Schema: asn1.ComponentSchema[DN]()},
-		{Name: "diagnosticMessage", Schema: ldapStringSchema},
-		{
-			Name:     "referral",
-			Taggings: []asn1.Tagging{{Tag: asn1.ClassContextSpecific | 3}},
-			Schema: &asn1.Schema{
-				Name:    "Referral",
-				Builtin: asn1.BuiltinSequenceOf,
-				Constraints: &asn1.Constraints{
-					Size: asn1.Bounds{Lower: 1},
+		Name:    "LDAPResult",
+		Builtin: asn1.BuiltinSequence,
+		Components: []asn1.Component{
+			{Name: "resultCode", Schema: asn1.ComponentSchema[ResultCode]()},
+			{Name: "matchedDN", Schema: asn1.ComponentSchema[DN]()},
+			{Name: "diagnosticMessage", Schema: ldapStringSchema},
+			{
+				Name:     "referral",
+				Taggings: []asn1.Tagging{{Tag: asn1.ClassContextSpecific | 3}},
+				Schema: &asn1.Schema{
+					Name:    "Referral",
+					Builtin: asn1.BuiltinSequenceOf,
+					Constraints: &asn1.Constraints{
+						Size: asn1.Bounds{Lower: 1},
+					},
+					Elem: &asn1.Component{
+						Name:   "uri",
+						Schema: asn1.ComponentSchema[URI](),
+					},
 				},
-				Elem: &asn1.Component{
-					Name:   "uri",
-					Schema: asn1.ComponentSchema[URI](),
-				},
+				Optional: true,
 			},
-			Optional: true,
 		},
+		Extensible: true,
 	}
 }
 
@@ -219,18 +292,16 @@ func (SASLCredentials) ASN1Schema() *asn1.Schema {
 
 // ASN1Schema implements [asn1.SchemaDefiner].
 func (BindResponse) ASN1Schema() *asn1.Schema {
-	return &asn1.Schema{
-		Name:     "BindResponse",
-		Builtin:  asn1.BuiltinSequence,
-		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 1}},
-		Components: append(resultComponents(), asn1.Component{
-			Name:     "serverSaslCreds",
-			Taggings: []asn1.Tagging{{Tag: asn1.ClassContextSpecific | 7}},
-			Schema:   asn1.ComponentSchema[[]byte](),
-			Optional: true,
-		}),
-		Extensible: true,
-	}
+	s := Result{}.ASN1Schema()
+	s.Name = "BindResponse"
+	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 1}}
+	s.Components = append(s.Components, asn1.Component{
+		Name:     "serverSaslCreds",
+		Taggings: []asn1.Tagging{{Tag: asn1.ClassContextSpecific | 7}},
+		Schema:   asn1.ComponentSchema[[]byte](),
+		Optional: true,
+	})
+	return s
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
@@ -240,6 +311,279 @@ func (UnbindRequest) ASN1Schema() *asn1.Schema {
 		Builtin:  asn1.BuiltinNull,
 		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 2}},
 	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (SearchScope) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Builtin:    asn1.BuiltinEnumerated,
+		Extensible: true,
+		NamedNumbers: asn1.NamedNumbers(
+			ScopeBaseObject,
+			ScopeSingleLevel,
+			ScopeWholeSubtree,
+		),
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (DerefAliases) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Builtin:    asn1.BuiltinEnumerated,
+		Extensible: true,
+		NamedNumbers: asn1.NamedNumbers(
+			DerefNever,
+			DerefInSearching,
+			DerefFindingBaseObj,
+			DerefAlways,
+		),
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (SearchRequest) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:     "SearchRequest",
+		Builtin:  asn1.BuiltinSequence,
+		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 3}},
+		Components: []asn1.Component{
+			{Name: "baseObject", Schema: asn1.ComponentSchema[DN]()},
+			{Name: "scope", Schema: asn1.ComponentSchema[SearchScope]()},
+			{Name: "derefAliases", Schema: asn1.ComponentSchema[DerefAliases]()},
+			{
+				Name:   "sizeLimit",
+				Schema: &asn1.Schema{Builtin: asn1.BuiltinInteger},
+				Constraints: &asn1.Constraints{
+					Value: asn1.Bounds{Lower: 0, Upper: math.MaxInt32},
+				},
+			},
+			{
+				Name:   "timeLimit",
+				Schema: &asn1.Schema{Builtin: asn1.BuiltinInteger},
+				Constraints: &asn1.Constraints{
+					Value: asn1.Bounds{Lower: 0, Upper: math.MaxInt32},
+				},
+			},
+			{Name: "typesOnly", Schema: asn1.ComponentSchema[bool]()},
+			{Name: "filter", Schema: asn1.ComponentSchema[filter.Filter]()},
+			{
+				Name: "attributes",
+				Schema: &asn1.Schema{
+					Name:    "AttributeSelection",
+					Builtin: asn1.BuiltinSequenceOf,
+					Elem: &asn1.Component{
+						Name:   "selector",
+						Schema: ldapStringSchema,
+					},
+				},
+			},
+		},
+		Extensible: true,
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (SearchResultEntry) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:     "SearchResultEntry",
+		Builtin:  asn1.BuiltinSequence,
+		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 4}},
+		Components: []asn1.Component{
+			{Name: "objectName", Schema: asn1.ComponentSchema[DN]()},
+			{
+				Name: "attributes",
+				Schema: &asn1.Schema{
+					Name:    "PartialAttributeList",
+					Builtin: asn1.BuiltinSequenceOf,
+					Elem: &asn1.Component{
+						Name:   "partialAttribute",
+						Schema: asn1.ComponentSchema[PartialAttribute](),
+					},
+				},
+			},
+		},
+		Extensible: true,
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (SearchResultDone) ASN1Schema() *asn1.Schema {
+	s := Result{}.ASN1Schema()
+	s.Name = "SearchResultDone"
+	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 5}}
+	return s
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (SearchResultReference) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:     "SearchResultReference",
+		Builtin:  asn1.BuiltinSequenceOf,
+		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 19}},
+		Constraints: &asn1.Constraints{
+			Size: asn1.Bounds{Lower: 1},
+		},
+		Elem: &asn1.Component{
+			Name:   "uri",
+			Schema: asn1.ComponentSchema[URI](),
+		},
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (ModifyOperation) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Builtin:    asn1.BuiltinEnumerated,
+		Extensible: true,
+		NamedNumbers: asn1.NamedNumbers(
+			ModifyAdd,
+			ModifyDelete,
+			ModifyReplace,
+		),
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (ModifyChange) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Builtin: asn1.BuiltinSequence,
+		Components: []asn1.Component{
+			{Name: "operation", Schema: asn1.ComponentSchema[ModifyOperation]()},
+			{Name: "modification", Schema: asn1.ComponentSchema[PartialAttribute]()},
+		},
+		Extensible: true,
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (ModifyRequest) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:     "ModifyRequest",
+		Builtin:  asn1.BuiltinSequence,
+		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 6}},
+		Components: []asn1.Component{
+			{Name: "object", Schema: asn1.ComponentSchema[DN]()},
+			{
+				Name: "changes",
+				Schema: &asn1.Schema{
+					Builtin: asn1.BuiltinSequenceOf,
+					Elem: &asn1.Component{
+						Name:   "change",
+						Schema: asn1.ComponentSchema[ModifyChange](),
+					},
+				},
+			},
+		},
+		Extensible: true,
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (ModifyResponse) ASN1Schema() *asn1.Schema {
+	s := Result{}.ASN1Schema()
+	s.Name = "ModifyResponse"
+	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 7}}
+	return s
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (AddRequest) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:     "AddRequest",
+		Builtin:  asn1.BuiltinSequence,
+		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 8}},
+		Components: []asn1.Component{
+			{Name: "entry", Schema: asn1.ComponentSchema[DN]()},
+			{
+				Name: "attributes",
+				Schema: &asn1.Schema{
+					Name:    "AttributeList",
+					Builtin: asn1.BuiltinSequenceOf,
+					Elem: &asn1.Component{
+						Name:   "attribute",
+						Schema: asn1.ComponentSchema[Attribute](),
+					},
+				},
+			},
+		},
+		Extensible: true,
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (AddResponse) ASN1Schema() *asn1.Schema {
+	s := Result{}.ASN1Schema()
+	s.Name = "AddResponse"
+	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 9}}
+	return s
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (DelRequest) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:     "DelRequest",
+		Builtin:  asn1.BuiltinOctetString,
+		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 10}},
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (DelResponse) ASN1Schema() *asn1.Schema {
+	s := Result{}.ASN1Schema()
+	s.Name = "DelResponse"
+	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 11}}
+	return s
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (ModifyDNRequest) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:     "ModifyDNRequest",
+		Builtin:  asn1.BuiltinSequence,
+		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 12}},
+		Components: []asn1.Component{
+			{Name: "entry", Schema: asn1.ComponentSchema[DN]()},
+			{Name: "newrdn", Schema: asn1.ComponentSchema[RDN]()},
+			{Name: "deleteoldrdn", Schema: asn1.ComponentSchema[bool]()},
+			{
+				Name:     "newSuperior",
+				Taggings: []asn1.Tagging{{Tag: asn1.ClassContextSpecific | 0}},
+				Schema:   asn1.ComponentSchema[DN](),
+				Optional: true,
+			},
+		},
+		Extensible: true,
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (ModifyDNResponse) ASN1Schema() *asn1.Schema {
+	s := Result{}.ASN1Schema()
+	s.Name = "ModifyDNResponse"
+	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 13}}
+	return s
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (CompareRequest) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:     "CompareRequest",
+		Builtin:  asn1.BuiltinSequence,
+		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 14}},
+		Components: []asn1.Component{
+			{Name: "entry", Schema: asn1.ComponentSchema[DN]()},
+			{Name: "ava", Schema: asn1.ComponentSchema[AttributeValueAssertion]()},
+		},
+		Extensible: true,
+	}
+}
+
+// ASN1Schema implements [asn1.SchemaDefiner].
+func (CompareResponse) ASN1Schema() *asn1.Schema {
+	s := Result{}.ASN1Schema()
+	s.Name = "CompareResponse"
+	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 15}}
+	return s
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
@@ -266,27 +610,25 @@ func (ExtendedRequest) ASN1Schema() *asn1.Schema {
 
 // ASN1Schema implements [asn1.SchemaDefiner].
 func (ExtendedResponse) ASN1Schema() *asn1.Schema {
-	return &asn1.Schema{
-		Name:     "ExtendedResponse",
-		Builtin:  asn1.BuiltinSequence,
-		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 24}},
-		Components: append(resultComponents(),
-			asn1.Component{
-				Name:     "responseName",
-				Taggings: []asn1.Tagging{{Tag: asn1.ClassContextSpecific | 10}},
-				Schema:   asn1.ComponentSchema[OID](),
-				// Empty OID is omitted on encode and decoded when responseName is absent.
-				Default: "",
-			},
-			asn1.Component{
-				Name:     "responseValue",
-				Taggings: []asn1.Tagging{{Tag: asn1.ClassContextSpecific | 11}},
-				Schema:   asn1.ComponentSchema[[]byte](),
-				Optional: true,
-			},
-		),
-		Extensible: true,
-	}
+	s := Result{}.ASN1Schema()
+	s.Name = "ExtendedResponse"
+	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 24}}
+	s.Components = append(s.Components,
+		asn1.Component{
+			Name:     "responseName",
+			Taggings: []asn1.Tagging{{Tag: asn1.ClassContextSpecific | 10}},
+			Schema:   asn1.ComponentSchema[OID](),
+			// Empty OID is omitted on encode and decoded when responseName is absent.
+			Default: "",
+		},
+		asn1.Component{
+			Name:     "responseValue",
+			Taggings: []asn1.Tagging{{Tag: asn1.ClassContextSpecific | 11}},
+			Schema:   asn1.ComponentSchema[[]byte](),
+			Optional: true,
+		},
+	)
+	return s
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
