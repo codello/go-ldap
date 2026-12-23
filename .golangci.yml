@@ -1,0 +1,9 @@
+version: "2"
+
+linters:
+  exclusions:
+    rules:
+      # The notation of a tag is its class and its number, also for number 0.
+      - text: 'SA4016: .*Class\w* \| 0 always equals'
+        linters:
+          - staticcheck
