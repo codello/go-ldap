@@ -19,7 +19,7 @@ type operationAlts struct {
 	SearchRequest         *SearchRequest
 	SearchResultEntry     *SearchResultEntry
 	SearchResultDone      *SearchResultDone
-	SearchResultReference SearchResultReference
+	SearchResultReference *SearchResultReference
 	ModifyRequest         *ModifyRequest
 	ModifyResponse        *ModifyResponse
 	AddRequest            *AddRequest

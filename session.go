@@ -5,9 +5,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"os"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // ErrRequestAbandoned is returned by [ResponseWriter.SendResponse] when the
@@ -21,6 +23,16 @@ var ErrSessionClosed = errors.New("ldap: session closed")
 // ErrNotSynchronous is returned by [Session.Upgrade] when called outside a
 // synchronous request.
 var ErrNotSynchronous = errors.New("ldap: upgrade requires synchronous request")
+
+var (
+	errSessionDraining = errors.New("ldap: session draining")
+
+	// aLongTimeAgo is a non-zero time far in the past, used to abort a pending
+	// Peek during graceful Shutdown without closing the connection.
+	aLongTimeAgo = time.Unix(1, 0)
+)
+
+const defaultShutdownWriteTimeout = 5 * time.Second
 
 type contextKey int
 
@@ -43,6 +55,15 @@ func ServerFromContext(ctx context.Context) *Server {
 	return s
 }
 
+// sessionState tracks the lifecycle state of a [Session].
+type sessionState int
+
+const (
+	sessionOpen sessionState = iota
+	sessionDraining
+	sessionClosed
+)
+
 // inflightRequest tracks the lifecycle of a single dispatched request.
 type inflightRequest struct {
 	id        MessageID
@@ -64,13 +85,18 @@ type Session struct {
 	writeMu sync.Mutex
 	conn    *Conn
 
-	mu       sync.Mutex
-	closed   bool
-	tlsState *tls.ConnectionState
-	authzID  AuthzID
-	syncReq  *inflightRequest
-	inflight map[MessageID]*inflightRequest
-	emptyCh  chan struct{}
+	mu          sync.Mutex
+	peek        *peekConn // swapped only under both writeMu and mu
+	state       sessionState
+	waiting     bool
+	idleArmed   bool
+	idleTimeout time.Duration
+	hsCancel    context.CancelFunc
+	tlsState    *tls.ConnectionState
+	authzID     AuthzID
+	syncReq     *inflightRequest
+	inflight    map[MessageID]*inflightRequest
+	emptyCh     chan struct{}
 
 	wg sync.WaitGroup
 }
@@ -80,17 +106,45 @@ func (s *Session) serve() {
 	defer func() {
 		_ = s.Close()
 		s.wg.Wait()
+		s.server.untrackSession(s)
 	}()
 
-	if tc, ok := s.conn.NetConn().(*tls.Conn); ok {
-		if err := tc.HandshakeContext(s.ctx); err != nil {
-			s.server.logger().Error("ldap: TLS handshake failed",
-				"remote", s.remoteAddr,
-				"err", err,
-			)
+	if tc, ok := s.peek.Conn.(*tls.Conn); ok {
+		var (
+			hsCtx    context.Context
+			hsCancel context.CancelFunc
+		)
+		if rt := s.server.sessionLimits(s).ReadTimeout; rt > 0 {
+			hsCtx, hsCancel = context.WithTimeout(s.ctx, rt)
+		} else {
+			hsCtx, hsCancel = context.WithCancel(s.ctx)
+		}
+
+		s.mu.Lock()
+		if s.state != sessionOpen {
+			s.mu.Unlock()
+			hsCancel()
 			return
 		}
+		s.hsCancel = hsCancel
+		s.mu.Unlock()
+
+		err := tc.HandshakeContext(hsCtx)
+		hsCancel()
+
 		s.mu.Lock()
+		s.hsCancel = nil
+		if err != nil {
+			draining := s.state == sessionDraining
+			s.mu.Unlock()
+			if !draining {
+				s.server.logger().Error("ldap: TLS handshake failed",
+					"remote", s.remoteAddr,
+					"err", err,
+				)
+			}
+			return
+		}
 		s.setTLSStateFromConn(tc)
 		s.mu.Unlock()
 	}
@@ -104,8 +158,13 @@ func (s *Session) serve() {
 	}
 
 	for {
-		msg, err := s.readMessage()
+		limits := s.server.sessionLimits(s)
+		msg, err := s.readMessage(limits)
 		if err != nil {
+			if errors.Is(err, errSessionDraining) {
+				s.wg.Wait()
+				_ = s.Disconnect(ResultUnavailable, "server shutting down")
+			}
 			return
 		}
 		if msg.ID == 0 {
@@ -116,13 +175,18 @@ func (s *Session) serve() {
 		synchronous := s.server.isSynchronous(msg)
 
 		s.mu.Lock()
-		if s.closed {
+		if s.state == sessionClosed {
 			s.mu.Unlock()
 			return
 		}
 		if _, exists := s.inflight[msg.ID]; exists {
 			s.mu.Unlock()
 			_ = s.Disconnect(ResultProtocolError, "duplicate message ID")
+			return
+		}
+		if !synchronous && limits.MaxPending > 0 && len(s.inflight) >= limits.MaxPending {
+			s.mu.Unlock()
+			_ = s.Disconnect(ResultUnavailable, "too many pending requests")
 			return
 		}
 		reqCtx, reqCancel := context.WithCancel(ctx)
@@ -141,6 +205,24 @@ func (s *Session) serve() {
 				s.invokeHandler(reqCtx, req, msg)
 			})
 		}
+	}
+}
+
+// beginShutdown stops the read loop from accepting further messages once any
+// message currently being read completes, and aborts any pending TLS handshake.
+func (s *Session) beginShutdown() {
+	s.mu.Lock()
+	var hsCancel context.CancelFunc
+	if s.state == sessionOpen {
+		s.state = sessionDraining
+		if s.waiting {
+			_ = s.peek.SetReadDeadline(aLongTimeAgo)
+		}
+		hsCancel = s.hsCancel
+	}
+	s.mu.Unlock()
+	if hsCancel != nil {
+		hsCancel()
 	}
 }
 
@@ -223,15 +305,13 @@ func (s *Session) InFlight() int {
 	return len(s.inflight)
 }
 
-// Abandon cancels the context of the in-flight request with messageID and
-// prevents it from writing further responses. If no matching request is in
-// progress, Abandon does nothing.
+// Abandon cancels the context of the asynchronous in-flight request with
+// messageID and prevents it from writing further responses. Synchronous
+// requests (Bind, Unbind, Abandon, StartTLS) cannot be abandoned (RFC 4511,
+// section 4.11). If no matching request is in progress, Abandon does nothing.
 func (s *Session) Abandon(messageID MessageID) {
 	s.mu.Lock()
 	req := s.inflight[messageID]
-	if req == nil && s.syncReq != nil && s.syncReq.id == messageID {
-		req = s.syncReq
-	}
 	var cancel context.CancelFunc
 	if req != nil {
 		req.abandoned.Store(true)
@@ -271,7 +351,7 @@ func (s *Session) Wait(ctx context.Context) error {
 		s.mu.Unlock()
 		return nil
 	}
-	if s.closed {
+	if s.state == sessionClosed {
 		s.mu.Unlock()
 		return ErrSessionClosed
 	}
@@ -296,6 +376,11 @@ func (s *Session) Wait(ctx context.Context) error {
 // Upgrade is only permitted while a synchronous request is running; otherwise
 // it returns [ErrNotSynchronous].
 //
+// The callback fn must complete any protocol handshake (such as
+// [tls.Conn.HandshakeContext]) before returning so that [Session.TLSConnectionState]
+// is immediately available and handshake errors are reported by Upgrade.
+// If fn returns an error or a nil connection, Upgrade closes the session.
+//
 // Upgrade panics if fn is nil.
 func (s *Session) Upgrade(fn func(net.Conn) (net.Conn, error)) error {
 	if fn == nil {
@@ -306,7 +391,7 @@ func (s *Session) Upgrade(fn func(net.Conn) (net.Conn, error)) error {
 	defer s.writeMu.Unlock()
 
 	s.mu.Lock()
-	if s.closed {
+	if s.state == sessionClosed {
 		s.mu.Unlock()
 		return ErrSessionClosed
 	}
@@ -314,24 +399,32 @@ func (s *Session) Upgrade(fn func(net.Conn) (net.Conn, error)) error {
 		s.mu.Unlock()
 		return ErrNotSynchronous
 	}
-	rawConn := s.conn.NetConn()
+	if s.peek.hasByte {
+		s.mu.Unlock()
+		return errors.New("ldap: cannot upgrade with buffered input")
+	}
+	rawConn := s.peek.Conn
 	s.mu.Unlock()
 
 	upgraded, err := fn(rawConn)
 	if err != nil {
+		_ = s.Close()
 		return err
 	}
 	if upgraded == nil {
+		_ = s.Close()
 		return errors.New("ldap: upgrade returned nil connection")
 	}
 
 	s.mu.Lock()
-	if s.closed {
+	if s.state == sessionClosed {
 		s.mu.Unlock()
 		_ = upgraded.Close()
 		return ErrSessionClosed
 	}
-	s.conn.reset(upgraded)
+	newPeek := &peekConn{Conn: upgraded}
+	s.peek = newPeek
+	s.conn.reset(newPeek)
 	s.setTLSStateFromConn(upgraded)
 	s.mu.Unlock()
 	return nil
@@ -350,15 +443,64 @@ func (s *Session) Notify(resp *ExtendedResponse, controls ...Control) error {
 	})
 }
 
-// readMessage reads the next message from the session connection. On size or
-// decode errors, it sends a Notice of Disconnection and closes the session.
-func (s *Session) readMessage() (Message, error) {
+// readMessage waits for and decodes the next message from the session
+// connection while applying limits. On size, decode, or timeout errors, it
+// sends a Notice of Disconnection and closes the session.
+func (s *Session) readMessage(limits Limits) (Message, error) {
+	s.mu.Lock()
+	switch s.state {
+	case sessionDraining:
+		s.mu.Unlock()
+		return Message{}, errSessionDraining
+	case sessionClosed:
+		s.mu.Unlock()
+		return Message{}, ErrSessionClosed
+	}
+	pc := s.peek
+	s.waiting = true
+	s.idleTimeout = limits.IdleTimeout
+	s.setIdleDeadlineLocked()
+	s.mu.Unlock()
+
+	err := pc.Peek()
+
+	s.mu.Lock()
+	s.waiting = false
+	draining := s.state == sessionDraining
+	idleArmed := s.idleArmed
+	s.idleArmed = false
+	s.mu.Unlock()
+
+	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			if draining {
+				return Message{}, errSessionDraining
+			}
+			if idleArmed {
+				_ = s.Disconnect(ResultUnavailable, "idle timeout")
+				return Message{}, err
+			}
+		}
+		return Message{}, err
+	}
+
+	s.conn.MaxMessageSize = max(limits.MaxMessageSize, 0)
+	if limits.ReadTimeout > 0 {
+		_ = pc.SetReadDeadline(time.Now().Add(limits.ReadTimeout))
+	} else {
+		_ = pc.SetReadDeadline(time.Time{})
+	}
 	msg, err := s.conn.ReadMessage()
+	// Clear the read deadline so synchronous handlers (such as StartTLS Upgrade)
+	// do not inherit a stale per-message read deadline.
+	_ = pc.SetReadDeadline(time.Time{})
 	if err != nil {
 		if errors.Is(err, ErrMessageTooLarge) {
 			_ = s.Disconnect(ResultProtocolError, "message too large")
 		} else if _, ok := errors.AsType[*DecodeError](err); ok {
 			_ = s.Disconnect(ResultProtocolError, "malformed message")
+		} else if limits.ReadTimeout > 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+			_ = s.Disconnect(ResultUnavailable, "read timeout")
 		}
 		return Message{}, err
 	}
@@ -369,6 +511,8 @@ func (s *Session) readMessage() (Message, error) {
 // non-nil, it verifies that req has neither been abandoned nor finished before
 // writing.
 func (s *Session) writeMessage(req *inflightRequest, msg Message) error {
+	wt := s.server.sessionLimits(s).WriteTimeout
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -381,10 +525,29 @@ func (s *Session) writeMessage(req *inflightRequest, msg Message) error {
 		}
 	}
 	s.mu.Lock()
-	closed := s.closed
+	closed := s.state == sessionClosed
 	s.mu.Unlock()
 	if closed {
 		return ErrSessionClosed
+	}
+	return s.writeMessageLocked(msg, wt)
+}
+
+// writeMessageLocked writes msg with write timeout wt. During graceful
+// shutdown, a fallback write deadline is applied if wt is non-positive.
+// Callers must hold s.writeMu.
+func (s *Session) writeMessageLocked(msg Message, wt time.Duration) error {
+	if wt <= 0 {
+		s.mu.Lock()
+		draining := s.state == sessionDraining
+		s.mu.Unlock()
+		if draining {
+			wt = defaultShutdownWriteTimeout
+		}
+	}
+	if wt > 0 {
+		_ = s.peek.SetWriteDeadline(time.Now().Add(wt))
+		defer func() { _ = s.peek.SetWriteDeadline(time.Time{}) }()
 	}
 	return s.conn.WriteMessage(msg)
 }
@@ -394,28 +557,30 @@ func (s *Session) writeMessage(req *inflightRequest, msg Message) error {
 // closes the session. Calling Disconnect on an already closed session has no
 // effect.
 func (s *Session) Disconnect(code ResultCode, message string) error {
+	wt := s.server.sessionLimits(s).WriteTimeout
+
 	s.writeMu.Lock()
 
 	s.mu.Lock()
-	if s.closed {
+	if s.state == sessionClosed {
 		s.mu.Unlock()
 		s.writeMu.Unlock()
 		return nil
 	}
 	s.mu.Unlock()
 
-	writeErr := s.conn.WriteMessage(Message{
+	writeErr := s.writeMessageLocked(Message{
 		ID: 0,
 		Op: &ExtendedResponse{
 			Code:              code,
 			DiagnosticMessage: message,
 			Name:              OIDNoticeOfDisconnection,
 		},
-	})
+	}, wt)
 
 	s.mu.Lock()
-	alreadyClosed := s.closed
-	s.closed = true
+	alreadyClosed := s.state == sessionClosed
+	s.state = sessionClosed
 	s.mu.Unlock()
 	s.writeMu.Unlock()
 
@@ -434,15 +599,30 @@ func (s *Session) Disconnect(code ResultCode, message string) error {
 // Calling Close more than once has no effect.
 func (s *Session) Close() error {
 	s.mu.Lock()
-	if s.closed {
+	if s.state == sessionClosed {
 		s.mu.Unlock()
 		return nil
 	}
-	s.closed = true
+	s.state = sessionClosed
 	s.mu.Unlock()
 
 	s.cancel()
 	return s.conn.Close()
+}
+
+// setIdleDeadlineLocked arms or clears the read deadline for the session's
+// idle timeout. Callers must hold s.mu.
+func (s *Session) setIdleDeadlineLocked() {
+	if s.state != sessionOpen || !s.waiting {
+		return
+	}
+	if len(s.inflight) == 0 && s.idleTimeout > 0 {
+		s.idleArmed = true
+		_ = s.peek.SetReadDeadline(time.Now().Add(s.idleTimeout))
+	} else {
+		s.idleArmed = false
+		_ = s.peek.SetReadDeadline(time.Time{})
+	}
 }
 
 // finishRequest clears req from either the synchronous slot or the in-flight
@@ -453,9 +633,12 @@ func (s *Session) finishRequest(req *inflightRequest) {
 		s.syncReq = nil
 	} else {
 		delete(s.inflight, req.id)
-		if len(s.inflight) == 0 && s.emptyCh != nil {
-			close(s.emptyCh)
-			s.emptyCh = nil
+		if len(s.inflight) == 0 {
+			if s.emptyCh != nil {
+				close(s.emptyCh)
+				s.emptyCh = nil
+			}
+			s.setIdleDeadlineLocked()
 		}
 	}
 	s.mu.Unlock()

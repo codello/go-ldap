@@ -129,7 +129,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 					BaseObject:   "",
 					Scope:        ldap.ScopeBaseObject,
 					DerefAliases: ldap.DerefNever,
-					Filter:       filter.Present("objectClass"),
+					Filter:       &filter.Present{Attribute: "objectClass"},
 					Attributes:   []string{"+"},
 				},
 			},
@@ -163,7 +163,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 		"SearchResultReference": {
 			msg: ldap.Message{
 				ID: 1,
-				Op: ldap.SearchResultReference{"ldap://a"},
+				Op: &ldap.SearchResultReference{"ldap://a"},
 			},
 			wire: "30 0f 02 01 01 73 0a 04 08 6c6461703a2f2f61",
 		},
@@ -222,7 +222,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 		"DelRequest": {
 			msg: ldap.Message{
 				ID: 4,
-				Op: ldap.DelRequest("cn=a"),
+				Op: new(ldap.DelRequest("cn=a")),
 			},
 			wire: "30 09 02 01 04 4a 04 636e3d61",
 		},
@@ -282,7 +282,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 		"AbandonRequest": {
 			msg: ldap.Message{
 				ID: 7,
-				Op: ldap.AbandonRequest(3),
+				Op: new(ldap.AbandonRequest(3)),
 			},
 			wire: "30 06 02 01 07 50 01 03",
 		},
@@ -479,7 +479,7 @@ func TestMessage_Constraints(t *testing.T) {
 			"MessageIDOverflow": {ID: 1 << 31, Op: &ldap.UnbindRequest{}},
 			"BindVersionZero":   {ID: 1, Op: &ldap.BindRequest{Version: 0, Authentication: ldap.SimpleAuth{}}},
 			"BindVersion128":    {ID: 1, Op: &ldap.BindRequest{Version: 128, Authentication: ldap.SimpleAuth{}}},
-			"AbandonIDOverflow": {ID: 1, Op: ldap.AbandonRequest(1 << 31)},
+			"AbandonIDOverflow": {ID: 1, Op: new(ldap.AbandonRequest(1 << 31))},
 			"EmptyReferralSlice": {
 				ID: 1,
 				Op: &ldap.BindResponse{

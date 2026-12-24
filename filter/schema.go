@@ -12,8 +12,8 @@ var ldapStringSchema = &asn1.Schema{Name: "LDAPString", Builtin: asn1.BuiltinOct
 // filterAlts defines the ASN.1 CHOICE alternatives for [Filter].
 type filterAlts struct {
 	asn1.Choice
-	And             And
-	Or              Or
+	And             *And
+	Or              *Or
 	Not             *Not
 	EqualityMatch   *Equal
 	Substrings      *Substrings
@@ -78,6 +78,12 @@ func (f Not) ASN1Value() (any, error) { return &f.Filter, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (f *Not) SetASN1Value(decode func(any) error) error { return decode(&f.Filter) }
+
+// ASN1Value implements [asn1.Valuer].
+func (f Present) ASN1Value() (any, error) { return f.Attribute, nil }
+
+// SetASN1Value implements [asn1.ValueSetter].
+func (f *Present) SetASN1Value(decode func(any) error) error { return decode(&f.Attribute) }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
 func (Equal) ASN1Schema() *asn1.Schema {

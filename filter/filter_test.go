@@ -29,7 +29,7 @@ func TestFilter_WireRoundTrip(t *testing.T) {
 		wire   string
 	}{
 		"Present": {
-			filter: ldapfilter.Present("objectClass"),
+			filter: &ldapfilter.Present{Attribute: "objectClass"},
 			wire:   "87 0b 6f626a656374436c617373",
 		},
 		"Equal": {
@@ -71,12 +71,12 @@ func TestFilter_WireRoundTrip(t *testing.T) {
 			wire: "a9 14 81 08 322e352e31332e32 82 02 636e 83 01 61 84 01 ff",
 		},
 		"NestedAndOrNot": {
-			filter: ldapfilter.And{
-				ldapfilter.Or{
-					ldapfilter.Present("a"),
-					ldapfilter.Present("b"),
+			filter: &ldapfilter.And{
+				&ldapfilter.Or{
+					&ldapfilter.Present{Attribute: "a"},
+					&ldapfilter.Present{Attribute: "b"},
 				},
-				&ldapfilter.Not{Filter: ldapfilter.Present("c")},
+				&ldapfilter.Not{Filter: &ldapfilter.Present{Attribute: "c"}},
 			},
 			wire: "a0 0d a1 06 87 01 61 87 01 62 a2 03 87 01 63",
 		},

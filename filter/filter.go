@@ -54,7 +54,9 @@ type LessOrEqual struct {
 }
 
 // Present matches when the named attribute is present in an entry.
-type Present string
+type Present struct {
+	Attribute string
+}
 
 // ApproxMatch matches when an attribute has a value approximately equal to
 // Value.
@@ -72,13 +74,13 @@ type ExtensibleMatch struct {
 	DNAttributes bool
 }
 
-func (And) isFilter(asn1.ChoiceOf[filterAlts])              {}
-func (Or) isFilter(asn1.ChoiceOf[filterAlts])               {}
+func (*And) isFilter(asn1.ChoiceOf[filterAlts])             {}
+func (*Or) isFilter(asn1.ChoiceOf[filterAlts])              {}
 func (*Not) isFilter(asn1.ChoiceOf[filterAlts])             {}
 func (*Equal) isFilter(asn1.ChoiceOf[filterAlts])           {}
 func (*Substrings) isFilter(asn1.ChoiceOf[filterAlts])      {}
 func (*GreaterOrEqual) isFilter(asn1.ChoiceOf[filterAlts])  {}
 func (*LessOrEqual) isFilter(asn1.ChoiceOf[filterAlts])     {}
-func (Present) isFilter(asn1.ChoiceOf[filterAlts])          {}
+func (*Present) isFilter(asn1.ChoiceOf[filterAlts])         {}
 func (*ApproxMatch) isFilter(asn1.ChoiceOf[filterAlts])     {}
 func (*ExtensibleMatch) isFilter(asn1.ChoiceOf[filterAlts]) {}

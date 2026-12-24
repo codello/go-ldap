@@ -276,43 +276,43 @@ type IntermediateResponse struct {
 	Value []byte
 }
 
-func (*BindRequest) isOperation(asn1.ChoiceOf[operationAlts])           {}
-func (*BindResponse) isOperation(asn1.ChoiceOf[operationAlts])          {}
-func (*UnbindRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
-func (*SearchRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
-func (*SearchResultEntry) isOperation(asn1.ChoiceOf[operationAlts])     {}
-func (*SearchResultDone) isOperation(asn1.ChoiceOf[operationAlts])      {}
-func (SearchResultReference) isOperation(asn1.ChoiceOf[operationAlts])  {}
-func (*ModifyRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
-func (*ModifyResponse) isOperation(asn1.ChoiceOf[operationAlts])        {}
-func (*AddRequest) isOperation(asn1.ChoiceOf[operationAlts])            {}
-func (*AddResponse) isOperation(asn1.ChoiceOf[operationAlts])           {}
-func (DelRequest) isOperation(asn1.ChoiceOf[operationAlts])             {}
-func (*DelResponse) isOperation(asn1.ChoiceOf[operationAlts])           {}
-func (*ModifyDNRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
-func (*ModifyDNResponse) isOperation(asn1.ChoiceOf[operationAlts])      {}
-func (*CompareRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
-func (*CompareResponse) isOperation(asn1.ChoiceOf[operationAlts])       {}
-func (AbandonRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
-func (*ExtendedRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
-func (*ExtendedResponse) isOperation(asn1.ChoiceOf[operationAlts])      {}
-func (*IntermediateResponse) isOperation(asn1.ChoiceOf[operationAlts])  {}
+func (*BindRequest) isOperation(asn1.ChoiceOf[operationAlts])          {}
+func (*BindResponse) isOperation(asn1.ChoiceOf[operationAlts])         {}
+func (*UnbindRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
+func (*SearchRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
+func (*SearchResultEntry) isOperation(asn1.ChoiceOf[operationAlts])    {}
+func (*SearchResultDone) isOperation(asn1.ChoiceOf[operationAlts])     {}
+func (*SearchResultReference) isOperation(asn1.ChoiceOf[operationAlts]) {}
+func (*ModifyRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
+func (*ModifyResponse) isOperation(asn1.ChoiceOf[operationAlts])       {}
+func (*AddRequest) isOperation(asn1.ChoiceOf[operationAlts])           {}
+func (*AddResponse) isOperation(asn1.ChoiceOf[operationAlts])          {}
+func (*DelRequest) isOperation(asn1.ChoiceOf[operationAlts])           {}
+func (*DelResponse) isOperation(asn1.ChoiceOf[operationAlts])          {}
+func (*ModifyDNRequest) isOperation(asn1.ChoiceOf[operationAlts])      {}
+func (*ModifyDNResponse) isOperation(asn1.ChoiceOf[operationAlts])     {}
+func (*CompareRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
+func (*CompareResponse) isOperation(asn1.ChoiceOf[operationAlts])      {}
+func (*AbandonRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
+func (*ExtendedRequest) isOperation(asn1.ChoiceOf[operationAlts])      {}
+func (*ExtendedResponse) isOperation(asn1.ChoiceOf[operationAlts])     {}
+func (*IntermediateResponse) isOperation(asn1.ChoiceOf[operationAlts]) {}
 
 func (*BindRequest) isRequest()     {}
 func (*UnbindRequest) isRequest()   {}
 func (*SearchRequest) isRequest()   {}
 func (*ModifyRequest) isRequest()   {}
 func (*AddRequest) isRequest()      {}
-func (DelRequest) isRequest()       {}
+func (*DelRequest) isRequest()      {}
 func (*ModifyDNRequest) isRequest() {}
 func (*CompareRequest) isRequest()  {}
-func (AbandonRequest) isRequest()   {}
+func (*AbandonRequest) isRequest()  {}
 func (*ExtendedRequest) isRequest() {}
 
 func (*BindResponse) isResponse()          {}
 func (*SearchResultEntry) isResponse()     {}
 func (*SearchResultDone) isResponse()      {}
-func (SearchResultReference) isResponse()  {}
+func (*SearchResultReference) isResponse() {}
 func (*ModifyResponse) isResponse()        {}
 func (*AddResponse) isResponse()           {}
 func (*DelResponse) isResponse()           {}

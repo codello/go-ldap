@@ -44,7 +44,7 @@ func TestConn_RoundTripAndEOF(t *testing.T) {
 				BaseObject:   "dc=example,dc=com",
 				Scope:        ldap.ScopeWholeSubtree,
 				DerefAliases: ldap.DerefNever,
-				Filter:       filter.Present("objectClass"),
+				Filter:       &filter.Present{Attribute: "objectClass"},
 				Attributes:   []string{"cn"},
 			},
 		},
