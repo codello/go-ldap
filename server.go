@@ -11,21 +11,20 @@ import (
 	"time"
 )
 
-// ErrServerClosed is returned by [Server.Serve], [Server.ServeTLS],
-// [Server.ListenAndServe], and [Server.ListenAndServeTLS] after a call to
+// ErrServerClosed is returned by [Server] methods after a call to
 // [Server.Shutdown] or [Server.Close].
 var ErrServerClosed = errors.New("ldap: server closed")
 
 // Handler responds to an LDAP [Message].
 //
-// ServeLDAP receives a ctx carrying the [*Session] and [*Server] (see
-// [SessionFromContext] and [ServerFromContext]). The ctx is canceled when the
-// request is abandoned or the session closes.
+// ServeLDAP receives a ctx for the current request. It carries the [*Session]
+// and [*Server] (see [SessionFromContext] and [ServerFromContext]). The ctx is
+// canceled with [ErrRequestAbandoned] when the request is abandoned or with
+// [ErrSessionClosed] when the session closes.
 //
-// Asynchronous requests run concurrently in separate goroutines; synchronous
-// requests run on the session's read loop (see [Server.Synchronous]).
-// A panic in ServeLDAP is recovered, logged to [Server.ErrorLog], and closes
-// the session.
+// Requests run concurrently in separate goroutines, unless indicated otherwise
+// by [Server.Synchronous]. A panic in ServeLDAP is recovered, logged to
+// [Server.ErrorLog], and closes the session.
 type Handler interface {
 	ServeLDAP(ctx context.Context, w ResponseWriter, msg Message)
 }
@@ -41,10 +40,10 @@ func (f HandlerFunc) ServeLDAP(ctx context.Context, w ResponseWriter, msg Messag
 // ResponseWriter writes LDAP responses for a single client request.
 // It must not be used after [Handler.ServeLDAP] returns.
 type ResponseWriter interface {
-	// SendResponse writes resp with optional controls using the request's
+	// WriteResponse writes resp with optional controls using the request's
 	// message ID. It returns [ErrRequestAbandoned] if the request was
 	// abandoned and [ErrSessionClosed] if the session has closed.
-	SendResponse(resp Response, controls ...Control) error
+	WriteResponse(resp Response, controls ...Control) error
 }
 
 // Server defines parameters for running an LDAP server.
@@ -57,12 +56,21 @@ type Server struct {
 
 	// Handler handles incoming LDAP messages.
 	// If nil, a default handler responds with [ResultUnwillingToPerform] to
-	// requests that expect a response, and [ResultProtocolError] to extended
-	// requests.
+	// requests that expect a response, responds with [ResultProtocolError] to
+	// extended requests, and closes the session on [UnbindRequest].
+	//
+	// Unless [Server.DisableProtocolDefaults] is true, [Server] wraps Handler
+	// with [ProtocolDefaults].
 	Handler Handler
 
-	// TLSConfig optionally provides a TLS configuration for [Server.ServeTLS]
-	// and [Server.ListenAndServeTLS].
+	// DisableProtocolDefaults disables the automatic [ProtocolDefaults]
+	// middleware around [Server.Handler]. Set this to true to handle raw
+	// protocol messages directly or to place middleware (such as logging)
+	// outside [ProtocolDefaults].
+	DisableProtocolDefaults bool
+
+	// TLSConfig optionally provides a TLS configuration for [Server.ServeTLS],
+	// [Server.ListenAndServeTLS], and StartTLS in [ProtocolDefaults].
 	TLSConfig *tls.Config
 
 	// Synchronous optionally marks additional messages to be handled
@@ -190,8 +198,11 @@ func (s *Server) Serve(l net.Listener) error {
 			if s.inShutdown.Load() {
 				return ErrServerClosed
 			}
-			type temporary interface{ Temporary() bool }
-			if te, ok := err.(temporary); ok && te.Temporary() {
+			type temporary interface {
+				error
+				Temporary() bool
+			}
+			if te, ok := errors.AsType[temporary](err); ok && te.Temporary() {
 				if tempDelay == 0 {
 					tempDelay = 5 * time.Millisecond
 				} else {
@@ -216,7 +227,7 @@ func (s *Server) Serve(l net.Listener) error {
 		sess := s.newSession(baseCtx, rawConn)
 		if !s.trackSession(sess) {
 			_ = sess.Close()
-			continue
+			return ErrServerClosed
 		}
 		go sess.serve()
 	}
@@ -352,17 +363,17 @@ func (s *Server) untrackListener(ln *onceCloseListener) {
 	s.mu.Unlock()
 }
 
-// closeListenersLocked closes every tracked listener and returns the first
-// close error. Callers must hold s.mu.
+// closeListenersLocked closes every tracked listener and returns any close
+// errors. Callers must hold s.mu.
 func (s *Server) closeListenersLocked() error {
-	var err error
+	var errs []error
 	for ln := range s.listeners {
-		if cerr := ln.Close(); cerr != nil && err == nil {
-			err = cerr
+		if err := ln.Close(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	clear(s.listeners)
-	return err
+	return errors.Join(errs...)
 }
 
 // trackSession adds sess to the active session set unless the server is
@@ -394,7 +405,7 @@ func (s *Server) untrackSession(sess *Session) {
 
 // newSession initializes a [Session] owned by s over rawConn.
 func (s *Server) newSession(parent context.Context, rawConn net.Conn) *Session {
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithCancelCause(parent)
 	pc := &peekConn{Conn: rawConn}
 	sess := &Session{
 		server:     s,
@@ -448,24 +459,26 @@ func (oc *onceCloseListener) Close() error {
 // defaultHandler is used when [Server.Handler] is nil.
 type defaultHandler struct{}
 
-func (defaultHandler) ServeLDAP(_ context.Context, w ResponseWriter, msg Message) {
+func (defaultHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Message) {
 	res := Result{Code: ResultUnwillingToPerform}
 	switch msg.Op.(type) {
 	case *BindRequest:
-		_ = w.SendResponse(&BindResponse{Result: res})
+		_ = w.WriteResponse(&BindResponse{Result: res})
+	case *UnbindRequest:
+		_ = SessionFromContext(ctx).Close()
 	case *SearchRequest:
-		_ = w.SendResponse(&SearchResultDone{Result: res})
+		_ = w.WriteResponse(&SearchResultDone{Result: res})
 	case *ModifyRequest:
-		_ = w.SendResponse(&ModifyResponse{Result: res})
+		_ = w.WriteResponse(&ModifyResponse{Result: res})
 	case *AddRequest:
-		_ = w.SendResponse(&AddResponse{Result: res})
+		_ = w.WriteResponse(&AddResponse{Result: res})
 	case *DelRequest:
-		_ = w.SendResponse(&DelResponse{Result: res})
+		_ = w.WriteResponse(&DelResponse{Result: res})
 	case *ModifyDNRequest:
-		_ = w.SendResponse(&ModifyDNResponse{Result: res})
+		_ = w.WriteResponse(&ModifyDNResponse{Result: res})
 	case *CompareRequest:
-		_ = w.SendResponse(&CompareResponse{Result: res})
+		_ = w.WriteResponse(&CompareResponse{Result: res})
 	case *ExtendedRequest:
-		_ = w.SendResponse(&ExtendedResponse{Code: ResultProtocolError})
+		_ = w.WriteResponse(&ExtendedResponse{Code: ResultProtocolError})
 	}
 }

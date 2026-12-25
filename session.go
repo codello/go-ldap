@@ -12,12 +12,14 @@ import (
 	"time"
 )
 
-// ErrRequestAbandoned is returned by [ResponseWriter.SendResponse] when the
-// request has been abandoned.
+// ErrRequestAbandoned is returned by [ResponseWriter.WriteResponse] when the
+// request has been abandoned, and is the cancellation cause of an abandoned
+// request's context.
 var ErrRequestAbandoned = errors.New("ldap: request abandoned")
 
 // ErrSessionClosed is returned by session and response operations after the
-// session has closed.
+// session has closed, and is the cancellation cause of a closed session's
+// context.
 var ErrSessionClosed = errors.New("ldap: session closed")
 
 // ErrNotSynchronous is returned by [Session.Upgrade] when called outside a
@@ -67,7 +69,7 @@ const (
 // inflightRequest tracks the lifecycle of a single dispatched request.
 type inflightRequest struct {
 	id        MessageID
-	cancel    context.CancelFunc
+	cancel    context.CancelCauseFunc
 	abandoned atomic.Bool
 	done      atomic.Bool
 }
@@ -79,7 +81,7 @@ type Session struct {
 	localAddr  net.Addr
 	remoteAddr net.Addr
 	ctx        context.Context
-	cancel     context.CancelFunc
+	cancel     context.CancelCauseFunc
 
 	// Lock ordering: writeMu must be acquired before mu when both are held.
 	writeMu sync.Mutex
@@ -104,12 +106,19 @@ type Session struct {
 // serve runs the full lifecycle of the session on its dedicated read goroutine.
 func (s *Session) serve() {
 	defer func() {
+		if r := recover(); r != nil {
+			s.server.logger().Error("ldap: panic serving session",
+				"remote", s.remoteAddr,
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+		}
 		_ = s.Close()
 		s.wg.Wait()
 		s.server.untrackSession(s)
 	}()
 
-	if tc, ok := s.peek.Conn.(*tls.Conn); ok {
+	if hc, ok := s.peek.Conn.(interface{ HandshakeContext(context.Context) error }); ok {
 		var (
 			hsCtx    context.Context
 			hsCancel context.CancelFunc
@@ -129,7 +138,7 @@ func (s *Session) serve() {
 		s.hsCancel = hsCancel
 		s.mu.Unlock()
 
-		err := tc.HandshakeContext(hsCtx)
+		err := hc.HandshakeContext(hsCtx)
 		hsCancel()
 
 		s.mu.Lock()
@@ -145,7 +154,7 @@ func (s *Session) serve() {
 			}
 			return
 		}
-		s.setTLSStateFromConn(tc)
+		s.setTLSStateFromConn(s.peek.Conn)
 		s.mu.Unlock()
 	}
 
@@ -189,7 +198,7 @@ func (s *Session) serve() {
 			_ = s.Disconnect(ResultUnavailable, "too many pending requests")
 			return
 		}
-		reqCtx, reqCancel := context.WithCancel(ctx)
+		reqCtx, reqCancel := context.WithCancelCause(ctx)
 		req := &inflightRequest{id: msg.ID, cancel: reqCancel}
 		if synchronous {
 			s.syncReq = req
@@ -231,7 +240,7 @@ func (s *Session) beginShutdown() {
 func (s *Session) invokeHandler(ctx context.Context, req *inflightRequest, msg Message) {
 	defer func() {
 		req.done.Store(true)
-		req.cancel()
+		req.cancel(nil)
 		if r := recover(); r != nil {
 			s.server.logger().Error("ldap: panic serving request",
 				"remote", s.remoteAddr,
@@ -247,6 +256,9 @@ func (s *Session) invokeHandler(ctx context.Context, req *inflightRequest, msg M
 	h := s.server.Handler
 	if h == nil {
 		h = defaultHandler{}
+	}
+	if !s.server.DisableProtocolDefaults {
+		h = ProtocolDefaults(h)
 	}
 	w := &responseWriter{sess: s, req: req}
 	h.ServeLDAP(ctx, w, msg)
@@ -312,7 +324,7 @@ func (s *Session) InFlight() int {
 func (s *Session) Abandon(messageID MessageID) {
 	s.mu.Lock()
 	req := s.inflight[messageID]
-	var cancel context.CancelFunc
+	var cancel context.CancelCauseFunc
 	if req != nil {
 		req.abandoned.Store(true)
 		cancel = req.cancel
@@ -320,7 +332,7 @@ func (s *Session) Abandon(messageID MessageID) {
 	s.mu.Unlock()
 
 	if cancel != nil {
-		cancel()
+		cancel(ErrRequestAbandoned)
 	}
 }
 
@@ -329,7 +341,7 @@ func (s *Session) Abandon(messageID MessageID) {
 // synchronous request is not affected.
 func (s *Session) AbandonAll() {
 	s.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(s.inflight))
+	cancels := make([]context.CancelCauseFunc, 0, len(s.inflight))
 	for _, req := range s.inflight {
 		req.abandoned.Store(true)
 		cancels = append(cancels, req.cancel)
@@ -337,7 +349,7 @@ func (s *Session) AbandonAll() {
 	s.mu.Unlock()
 
 	for _, cancel := range cancels {
-		cancel()
+		cancel(ErrRequestAbandoned)
 	}
 }
 
@@ -482,7 +494,7 @@ func (s *Session) readMessage(limits Limits) (Message, error) {
 		return Message{}, err
 	}
 
-	s.conn.MaxMessageSize = max(limits.MaxMessageSize, 0)
+	s.conn.MaxMessageSize = limits.MaxMessageSize
 	if limits.ReadTimeout > 0 {
 		_ = pc.SetReadDeadline(time.Now().Add(limits.ReadTimeout))
 	} else {
@@ -584,7 +596,7 @@ func (s *Session) Disconnect(code ResultCode, message string) error {
 	if alreadyClosed {
 		return writeErr
 	}
-	s.cancel()
+	s.cancel(ErrSessionClosed)
 	closeErr := s.conn.Close()
 	if writeErr != nil {
 		return writeErr
@@ -603,7 +615,7 @@ func (s *Session) Close() error {
 	s.state = sessionClosed
 	s.mu.Unlock()
 
-	s.cancel()
+	s.cancel(ErrSessionClosed)
 	return s.conn.Close()
 }
 
@@ -647,8 +659,8 @@ type responseWriter struct {
 	req  *inflightRequest
 }
 
-// SendResponse implements [ResponseWriter].
-func (w *responseWriter) SendResponse(resp Response, controls ...Control) error {
+// WriteResponse implements [ResponseWriter].
+func (w *responseWriter) WriteResponse(resp Response, controls ...Control) error {
 	if resp == nil {
 		return errors.New("ldap: nil response")
 	}
@@ -657,4 +669,46 @@ func (w *responseWriter) SendResponse(resp Response, controls ...Control) error 
 		Op:       resp,
 		Controls: controls,
 	})
+}
+
+// peekConn wraps a [net.Conn] with a single-byte peek buffer so the server can
+// wait for the next message (with an idle timeout or shutdown abort) without
+// consuming bytes from the stream.
+//
+// peekConn intentionally does not implement [io.ByteReader] so [tlv.Decoder]
+// keeps its own bounded reader and never reads past a message boundary.
+type peekConn struct {
+	net.Conn
+	hasByte bool
+	b       byte
+}
+
+// Peek blocks until at least one byte is available from the underlying
+// connection, buffering that single byte for the next Read call.
+func (p *peekConn) Peek() error {
+	if p.hasByte {
+		return nil
+	}
+	var buf [1]byte
+	n, err := p.Conn.Read(buf[:])
+	if n == 1 {
+		p.b = buf[0]
+		p.hasByte = true
+		return nil
+	}
+	return err
+}
+
+// Read returns the peeked byte first, if present, and otherwise reads directly
+// from the underlying connection.
+func (p *peekConn) Read(dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if p.hasByte {
+		dst[0] = p.b
+		p.hasByte = false
+		return 1, nil
+	}
+	return p.Conn.Read(dst)
 }

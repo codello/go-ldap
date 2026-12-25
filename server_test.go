@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -38,7 +39,7 @@ func TestDefaultLimits(t *testing.T) {
 			sess := ldap.SessionFromContext(ctx)
 			sess.SetAuthzID(ldap.DNAuthzID("cn=alice"))
 			authLimits <- ldap.DefaultLimits(sess)
-			_ = w.SendResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+			_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 		}),
 	}
 	c := dialServer(t, startServer(t, srv))
@@ -124,6 +125,18 @@ func TestServer_DefaultHandler(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("Unbind", func(t *testing.T) {
+		t.Parallel()
+		c := dialServer(t, startServer(t, &ldap.Server{}))
+
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.UnbindRequest{}}); err != nil {
+			t.Fatalf("WriteMessage(Unbind) error = %v", err)
+		}
+		if _, err := c.ReadMessage(); err != io.EOF {
+			t.Fatalf("ReadMessage after Unbind error = %v, want io.EOF", err)
+		}
+	})
 }
 
 func TestServer_Contexts(t *testing.T) {
@@ -136,7 +149,7 @@ func TestServer_Contexts(t *testing.T) {
 		const baseKey key = "base"
 		const sessKey key = "sess"
 
-		ctxCanceled := make(chan struct{})
+		ctxCanceled := make(chan error, 1)
 		var srv *ldap.Server
 		srv = &ldap.Server{
 			BaseContext: func(net.Listener) context.Context {
@@ -152,7 +165,7 @@ func TestServer_Contexts(t *testing.T) {
 				if s.LocalAddr() == nil || s.RemoteAddr() == nil {
 					t.Error("session addresses must be non-nil")
 				}
-				context.AfterFunc(ctx, func() { close(ctxCanceled) })
+				context.AfterFunc(ctx, func() { ctxCanceled <- context.Cause(ctx) })
 				return context.WithValue(ctx, sessKey, "from-session")
 			},
 			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
@@ -165,7 +178,7 @@ func TestServer_Contexts(t *testing.T) {
 				if ldap.SessionFromContext(ctx) == nil {
 					t.Error("SessionFromContext nil in handler")
 				}
-				_ = w.SendResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+				_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
 			}),
 		}
 
@@ -179,9 +192,31 @@ func TestServer_Contexts(t *testing.T) {
 
 		_ = c.Close()
 		select {
-		case <-ctxCanceled:
+		case cause := <-ctxCanceled:
+			if !errors.Is(cause, ldap.ErrSessionClosed) {
+				t.Fatalf("context.Cause(ctx) = %v, want ErrSessionClosed", cause)
+			}
 		case <-time.After(time.Second):
 			t.Fatal("SessionContext ctx was not canceled after session closed")
+		}
+	})
+
+	t.Run("SessionContextPanicRecovered", func(t *testing.T) {
+		t.Parallel()
+
+		var logBuf bytes.Buffer
+		srv := &ldap.Server{
+			ErrorLog: slog.New(slog.NewTextHandler(&logBuf, nil)),
+			SessionContext: func(context.Context, *ldap.Session) context.Context {
+				return nil
+			},
+		}
+		c := dialServer(t, startServer(t, srv))
+		if _, err := c.ReadMessage(); err != io.EOF {
+			t.Fatalf("ReadMessage after SessionContext panic error = %v, want io.EOF", err)
+		}
+		if !strings.Contains(logBuf.String(), "SessionContext returned a nil context") {
+			t.Fatalf("ErrorLog = %q, want panic message", logBuf.String())
 		}
 	})
 
@@ -218,10 +253,10 @@ func TestServer_Synchronous(t *testing.T) {
 					if secondSeen.Load() {
 						t.Error("second message was dispatched while synchronous Bind was active")
 					}
-					_ = w.SendResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 				case *ldap.DelRequest:
 					secondSeen.Store(true)
-					_ = w.SendResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+					_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
 				}
 			}),
 		}
@@ -283,11 +318,11 @@ func TestServer_Synchronous(t *testing.T) {
 					if err := sess.Upgrade(func(nc net.Conn) (net.Conn, error) { return nc, nil }); err != nil {
 						t.Errorf("Upgrade() during custom synchronous request error = %v", err)
 					}
-					if err := w.SendResponse(&ldap.DelResponse{Code: ldap.ResultSuccess}); err != nil {
-						t.Errorf("SendResponse(Del) error = %v", err)
+					if err := w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess}); err != nil {
+						t.Errorf("WriteResponse(Del) error = %v", err)
 					}
 				case *ldap.CompareRequest:
-					_ = w.SendResponse(&ldap.CompareResponse{Code: ldap.ResultCompareTrue})
+					_ = w.WriteResponse(&ldap.CompareResponse{Code: ldap.ResultCompareTrue})
 				}
 			}),
 		}
@@ -369,7 +404,7 @@ func TestServer_ServeTLS(t *testing.T) {
 			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
 				_, ok := ldap.SessionFromContext(ctx).TLSConnectionState()
 				handlerTLS <- ok
-				_ = w.SendResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+				_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
 			}),
 		}
 
@@ -460,7 +495,70 @@ func TestServer_ServeTLS(t *testing.T) {
 			t.Fatalf("ServeTLS() error = %v, want ErrServerClosed", err)
 		}
 	})
+
+	t.Run("WrappedTLSConn", func(t *testing.T) {
+		t.Parallel()
+
+		type wrappedTLSConn struct {
+			*tls.Conn
+		}
+
+		tlsActive := make(chan bool, 1)
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
+				_, ok := ldap.SessionFromContext(ctx).TLSConnectionState()
+				tlsActive <- ok
+				_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+			}),
+		}
+
+		base := newPipeListener()
+		serverCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+		wln := &wrappedListener{
+			Listener: base,
+			accept: func() (net.Conn, error) {
+				nc, err := base.Accept()
+				if err != nil {
+					return nil, err
+				}
+				return wrappedTLSConn{Conn: tls.Server(nc, serverCfg)}, nil
+			},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = srv.Serve(wln)
+		}()
+		t.Cleanup(func() {
+			_ = srv.Close()
+			<-done
+		})
+
+		tlsClient := tls.Client(base.Dial(), clientTLS)
+		if err := tlsClient.HandshakeContext(t.Context()); err != nil {
+			t.Fatalf("client HandshakeContext() error = %v", err)
+		}
+		c := ldap.NewConn(tlsClient)
+		defer func() { _ = c.Close() }()
+
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
+			t.Fatalf("WriteMessage() error = %v", err)
+		}
+		if _, err := c.ReadMessage(); err != nil {
+			t.Fatalf("ReadMessage() error = %v", err)
+		}
+		if !<-tlsActive {
+			t.Fatal("TLSConnectionState was false for wrapped TLS conn")
+		}
+	})
 }
+
+type wrappedListener struct {
+	net.Listener
+	accept func() (net.Conn, error)
+}
+
+func (l *wrappedListener) Accept() (net.Conn, error) { return l.accept() }
 
 type flakyListener struct {
 	net.Listener
@@ -474,7 +572,7 @@ func (tempAcceptError) Temporary() bool { return true }
 
 func (l *flakyListener) Accept() (net.Conn, error) {
 	if l.remaining.Add(-1) >= 0 {
-		return nil, tempAcceptError{}
+		return nil, fmt.Errorf("accept: %w", tempAcceptError{})
 	}
 	return l.Listener.Accept()
 }
@@ -486,7 +584,7 @@ func TestServer_AcceptBackoffOnTemporaryError(t *testing.T) {
 	srv := &ldap.Server{
 		ErrorLog: slog.New(slog.NewTextHandler(&logBuf, nil)),
 		Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, _ ldap.Message) {
-			_ = w.SendResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+			_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
 		}),
 	}
 
@@ -527,7 +625,7 @@ func TestServer_Shutdown(t *testing.T) {
 			Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, _ ldap.Message) {
 				close(reqStarted)
 				<-releaseReq
-				_ = w.SendResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+				_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
 			}),
 		}
 		srv.RegisterOnShutdown(func() { close(hookCalled) })

@@ -21,22 +21,21 @@ type Limits struct {
 	// bytes, excluding its outer TLV header.
 	MaxMessageSize int
 
-	// MaxPending is the maximum number of concurrent asynchronous requests
-	// allowed on a session. Synchronous requests do not count toward this
-	// limit. Exceeding it disconnects the session with [ResultUnavailable].
+	// MaxPending is the maximum number of concurrent requests allowed on a
+	// session. Synchronous requests do not count toward this limit. Exceeding
+	// it disconnects the session with [ResultUnavailable].
 	MaxPending int
 
-	// IdleTimeout is the maximum time a session may remain idle between
+	// IdleTimeout is the maximum duration a session may remain idle between
 	// messages while no requests are in progress. [DefaultLimits] leaves this
 	// disabled (0).
 	IdleTimeout time.Duration
 
-	// ReadTimeout is the maximum time allowed to read the remainder of a
-	// message after its first byte arrives, and to complete the initial TLS
-	// handshake on a TLS listener.
+	// ReadTimeout is the maximum duration allowed to read the remainder of a
+	// message after its first byte arrives.
 	ReadTimeout time.Duration
 
-	// WriteTimeout is the maximum time allowed to write a single outgoing
+	// WriteTimeout is the maximum duration allowed to write a single outgoing
 	// message.
 	WriteTimeout time.Duration
 }
@@ -66,7 +65,7 @@ func (s *Server) sessionLimits(sess *Session) Limits {
 	}
 	l := s.SessionLimits(sess)
 	if l.MaxMessageSize != 0 && l.MaxPending != 0 &&
-		l.IdleTimeout != 0 && l.ReadTimeout != 0 && l.WriteTimeout != 0 {
+		l.ReadTimeout != 0 && l.WriteTimeout != 0 {
 		return l
 	}
 	def := DefaultLimits(sess)
@@ -75,9 +74,6 @@ func (s *Server) sessionLimits(sess *Session) Limits {
 	}
 	if l.MaxPending == 0 {
 		l.MaxPending = def.MaxPending
-	}
-	if l.IdleTimeout == 0 {
-		l.IdleTimeout = def.IdleTimeout
 	}
 	if l.ReadTimeout == 0 {
 		l.ReadTimeout = def.ReadTimeout
