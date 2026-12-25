@@ -45,7 +45,7 @@ func TestDefaultLimits(t *testing.T) {
 
 	if err := c.WriteMessage(ldap.Message{
 		ID: 1,
-		Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth("pw")},
+		Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{Password: []byte("pw")}},
 	}); err != nil {
 		t.Fatalf("WriteMessage() error = %v", err)
 	}
@@ -73,7 +73,7 @@ func TestServer_DefaultHandler(t *testing.T) {
 		want ldap.Operation
 	}{
 		"Bind": {
-			op:   &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth(nil)},
+			op:   &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
 			want: &ldap.BindResponse{Code: ldap.ResultUnwillingToPerform},
 		},
 		"Search": {
@@ -89,7 +89,7 @@ func TestServer_DefaultHandler(t *testing.T) {
 			want: &ldap.AddResponse{Code: ldap.ResultUnwillingToPerform},
 		},
 		"Del": {
-			op:   new(ldap.DelRequest("cn=a")),
+			op:   &ldap.DelRequest{Entry: "cn=a"},
 			want: &ldap.DelResponse{Code: ldap.ResultUnwillingToPerform},
 		},
 		"ModifyDN": {
@@ -170,7 +170,7 @@ func TestServer_Contexts(t *testing.T) {
 		}
 
 		c := dialServer(t, startServer(t, srv))
-		if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 			t.Fatalf("WriteMessage() error = %v", err)
 		}
 		if _, err := c.ReadMessage(); err != nil {
@@ -229,7 +229,7 @@ func TestServer_Synchronous(t *testing.T) {
 
 		if err := c.WriteMessage(ldap.Message{
 			ID: 1,
-			Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth(nil)},
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
 		}); err != nil {
 			t.Fatalf("WriteMessage(Bind) error = %v", err)
 		}
@@ -238,7 +238,7 @@ func TestServer_Synchronous(t *testing.T) {
 		// net.Pipe is unbuffered; WriteMessage blocks until the server reads it.
 		writeDone := make(chan error, 1)
 		go func() {
-			writeDone <- c.WriteMessage(ldap.Message{ID: 2, Op: new(ldap.DelRequest("cn=x"))})
+			writeDone <- c.WriteMessage(ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=x"}})
 		}()
 
 		select {
@@ -293,7 +293,7 @@ func TestServer_Synchronous(t *testing.T) {
 		}
 		c := dialServer(t, startServer(t, srv))
 
-		if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 			t.Fatalf("WriteMessage(Del) error = %v", err)
 		}
 		<-entered
@@ -337,7 +337,7 @@ func TestServer_PanicRecovery(t *testing.T) {
 	}
 	c := dialServer(t, startServer(t, srv))
 
-	if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+	if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 		t.Fatalf("WriteMessage() error = %v", err)
 	}
 	if _, err := c.ReadMessage(); err != io.EOF {
@@ -394,7 +394,7 @@ func TestServer_ServeTLS(t *testing.T) {
 		if !<-sessCtxTLS {
 			t.Fatal("TLSConnectionState was false in SessionContext")
 		}
-		if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 			t.Fatalf("WriteMessage() error = %v", err)
 		}
 		if _, err := c.ReadMessage(); err != nil {
@@ -505,7 +505,7 @@ func TestServer_AcceptBackoffOnTemporaryError(t *testing.T) {
 	})
 
 	c := dialServer(t, base)
-	if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+	if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 		t.Fatalf("WriteMessage() error = %v", err)
 	}
 	if _, err := c.ReadMessage(); err != nil {
@@ -537,7 +537,7 @@ func TestServer_Shutdown(t *testing.T) {
 		go func() { serveErr <- srv.Serve(ln) }()
 
 		c := dialServer(t, ln)
-		if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 			t.Fatalf("WriteMessage() error = %v", err)
 		}
 		<-reqStarted
@@ -603,7 +603,7 @@ func TestServer_Shutdown(t *testing.T) {
 		go func() { _ = srv.Serve(ln) }()
 
 		c := dialServer(t, ln)
-		if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 			t.Fatalf("WriteMessage() error = %v", err)
 		}
 		<-reqStarted
@@ -648,7 +648,7 @@ func TestServer_Close(t *testing.T) {
 	go func() { serveErr <- srv.Serve(ln) }()
 
 	c := dialServer(t, ln)
-	if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+	if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 		t.Fatalf("WriteMessage() error = %v", err)
 	}
 	<-reqStarted

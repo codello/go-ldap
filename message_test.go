@@ -24,7 +24,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 				Op: &ldap.BindRequest{
 					Version:        3,
 					Name:           "",
-					Authentication: ldap.SimpleAuth{},
+					Authentication: &ldap.SimpleAuth{Password: []byte{}},
 				},
 			},
 			// Captured standard OpenLDAP anonymous v3 BindRequest.
@@ -36,7 +36,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 				Op: &ldap.BindRequest{
 					Version:        3,
 					Name:           "cn=admin",
-					Authentication: ldap.SimpleAuth("secret"),
+					Authentication: &ldap.SimpleAuth{Password: []byte("secret")},
 				},
 			},
 			wire: "30 1a 02 01 02 60 15 02 01 03 04 08 636e3d61646d696e 80 06 736563726574",
@@ -153,7 +153,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 		"SearchResultReference": {
 			msg: ldap.Message{
 				ID: 1,
-				Op: &ldap.SearchResultReference{"ldap://a"},
+				Op: &ldap.SearchResultReference{URIs: []ldap.URI{"ldap://a"}},
 			},
 			wire: "30 0f 02 01 01 73 0a 04 08 6c6461703a2f2f61",
 		},
@@ -212,7 +212,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 		"DelRequest": {
 			msg: ldap.Message{
 				ID: 4,
-				Op: new(ldap.DelRequest("cn=a")),
+				Op: &ldap.DelRequest{Entry: "cn=a"},
 			},
 			wire: "30 09 02 01 04 4a 04 636e3d61",
 		},
@@ -272,7 +272,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 		"AbandonRequest": {
 			msg: ldap.Message{
 				ID: 7,
-				Op: new(ldap.AbandonRequest(3)),
+				Op: &ldap.AbandonRequest{MessageID: 3},
 			},
 			wire: "30 06 02 01 07 50 01 03",
 		},
@@ -397,7 +397,7 @@ func TestMessage_SimpleAuthNil(t *testing.T) {
 		ID: 1,
 		Op: &ldap.BindRequest{
 			Version:        3,
-			Authentication: ldap.SimpleAuth(nil),
+			Authentication: &ldap.SimpleAuth{},
 		},
 	}
 	got, err := ber.Marshal(msg, ldap.EncodingOptions)
@@ -476,9 +476,9 @@ func TestMessage_Constraints(t *testing.T) {
 		t.Parallel()
 		cases := map[string]ldap.Message{
 			"MessageIDOverflow": {ID: 1 << 31, Op: &ldap.UnbindRequest{}},
-			"BindVersionZero":   {ID: 1, Op: &ldap.BindRequest{Version: 0, Authentication: ldap.SimpleAuth{}}},
-			"BindVersion128":    {ID: 1, Op: &ldap.BindRequest{Version: 128, Authentication: ldap.SimpleAuth{}}},
-			"AbandonIDOverflow": {ID: 1, Op: new(ldap.AbandonRequest(1 << 31))},
+			"BindVersionZero":   {ID: 1, Op: &ldap.BindRequest{Version: 0, Authentication: &ldap.SimpleAuth{}}},
+			"BindVersion128":    {ID: 1, Op: &ldap.BindRequest{Version: 128, Authentication: &ldap.SimpleAuth{}}},
+			"AbandonIDOverflow": {ID: 1, Op: &ldap.AbandonRequest{MessageID: 1 << 31}},
 			"EmptyReferral": {
 				ID: 1,
 				Op: &ldap.BindResponse{Code: ldap.ResultReferral, Referral: []ldap.URI{}},
@@ -573,7 +573,7 @@ func TestMessage_Extensibility(t *testing.T) {
 			wire: "30 12 02 01 01 60 0a 02 01 03 04 00 80 00 89 01 ff 81 01 aa",
 			want: ldap.Message{
 				ID: 1,
-				Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth{}},
+				Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{Password: []byte{}}},
 			},
 		},
 	}

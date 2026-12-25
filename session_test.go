@@ -46,7 +46,7 @@ func TestSession_ConcurrentPipeliningAndControls(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("WriteMessage(1) error = %v", err)
 	}
-	if err := c.WriteMessage(ldap.Message{ID: 2, Op: new(ldap.DelRequest("cn=b"))}); err != nil {
+	if err := c.WriteMessage(ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=b"}}); err != nil {
 		t.Fatalf("WriteMessage(2) error = %v", err)
 	}
 
@@ -102,7 +102,7 @@ func TestSession_AuthzID(t *testing.T) {
 
 	if err := c.WriteMessage(ldap.Message{
 		ID: 1,
-		Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth("pw")},
+		Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{Password: []byte("pw")}},
 	}); err != nil {
 		t.Fatalf("WriteMessage(Bind) error = %v", err)
 	}
@@ -110,7 +110,7 @@ func TestSession_AuthzID(t *testing.T) {
 		t.Fatalf("ReadMessage(Bind) error = %v", err)
 	}
 
-	if err := c.WriteMessage(ldap.Message{ID: 2, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+	if err := c.WriteMessage(ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 		t.Fatalf("WriteMessage(Del) error = %v", err)
 	}
 	got, err := c.ReadMessage()
@@ -148,7 +148,7 @@ func TestSession_ResponseWriterErrors(t *testing.T) {
 
 	if err := c.WriteMessage(ldap.Message{
 		ID: 1,
-		Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth(nil)},
+		Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
 	}); err != nil {
 		t.Fatalf("WriteMessage(1) error = %v", err)
 	}
@@ -159,7 +159,7 @@ func TestSession_ResponseWriterErrors(t *testing.T) {
 		t.Fatal("SendResponse(nil) = nil, want error")
 	}
 
-	if err := c.WriteMessage(ldap.Message{ID: 2, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+	if err := c.WriteMessage(ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 		t.Fatalf("WriteMessage(2) error = %v", err)
 	}
 	if _, err := c.ReadMessage(); err != nil {
@@ -192,7 +192,7 @@ func TestSession_AbandonAndWait(t *testing.T) {
 					writeErrCh <- w.SendResponse(&ldap.SearchResultDone{Code: ldap.ResultSuccess})
 					<-release
 				case *ldap.AbandonRequest:
-					sess.Abandon(ldap.MessageID(*op))
+					sess.Abandon(op.MessageID)
 				}
 			}),
 		}
@@ -206,7 +206,7 @@ func TestSession_AbandonAndWait(t *testing.T) {
 		}
 		<-started
 
-		if err := c.WriteMessage(ldap.Message{ID: 2, Op: new(ldap.AbandonRequest(1))}); err != nil {
+		if err := c.WriteMessage(ldap.Message{ID: 2, Op: &ldap.AbandonRequest{MessageID: 1}}); err != nil {
 			t.Fatalf("WriteMessage(Abandon) error = %v", err)
 		}
 		<-abandoned
@@ -218,7 +218,7 @@ func TestSession_AbandonAndWait(t *testing.T) {
 		// Keep release open until after reading the Notice so the abandoned handler
 		// cannot finish before the server checks the in-flight table.
 		defer close(release)
-		if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=dup"))}); err != nil {
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=dup"}}); err != nil {
 			t.Fatalf("WriteMessage(dup) error = %v", err)
 		}
 		assertDisconnectNotice(t, c, ldap.ResultProtocolError)
@@ -241,7 +241,7 @@ func TestSession_AbandonAndWait(t *testing.T) {
 
 		if err := c.WriteMessage(ldap.Message{
 			ID: 1,
-			Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth(nil)},
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
 		}); err != nil {
 			t.Fatalf("WriteMessage(Bind) error = %v", err)
 		}
@@ -290,7 +290,7 @@ func TestSession_AbandonAndWait(t *testing.T) {
 
 		if err := c.WriteMessage(ldap.Message{
 			ID: 1,
-			Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth(nil)},
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
 		}); err != nil {
 			t.Fatalf("WriteMessage(idle Bind) error = %v", err)
 		}
@@ -311,7 +311,7 @@ func TestSession_AbandonAndWait(t *testing.T) {
 
 		if err := c.WriteMessage(ldap.Message{
 			ID: 3,
-			Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth(nil)},
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
 		}); err != nil {
 			t.Fatalf("WriteMessage(Bind) error = %v", err)
 		}
@@ -366,7 +366,7 @@ func TestSession_AbandonAndWait(t *testing.T) {
 
 		if err := c.WriteMessage(ldap.Message{
 			ID: 2,
-			Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth(nil)},
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
 		}); err != nil {
 			t.Fatalf("WriteMessage(Bind) error = %v", err)
 		}
@@ -421,7 +421,7 @@ func TestSession_Upgrade(t *testing.T) {
 		c := dialServer(t, startServer(t, srv))
 
 		// Upgrade outside a synchronous request fails with ErrNotSynchronous.
-		if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=before"))}); err != nil {
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=before"}}); err != nil {
 			t.Fatalf("WriteMessage(1) error = %v", err)
 		}
 		if _, err := c.ReadMessage(); err != nil {
@@ -449,7 +449,7 @@ func TestSession_Upgrade(t *testing.T) {
 		}
 
 		// Subsequent request runs over TLS with TLSConnectionState populated.
-		if err := c.WriteMessage(ldap.Message{ID: 3, Op: new(ldap.DelRequest("cn=after"))}); err != nil {
+		if err := c.WriteMessage(ldap.Message{ID: 3, Op: &ldap.DelRequest{Entry: "cn=after"}}); err != nil {
 			t.Fatalf("WriteMessage(3) error = %v", err)
 		}
 		if _, err := c.ReadMessage(); err != nil {
@@ -533,7 +533,7 @@ func TestSession_Upgrade(t *testing.T) {
 
 		if err := c.WriteMessage(ldap.Message{
 			ID: 1,
-			Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth(nil)},
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
 		}); err != nil {
 			t.Fatalf("WriteMessage() error = %v", err)
 		}
@@ -582,7 +582,7 @@ func TestSession_NotifyDisconnectClose(t *testing.T) {
 	}
 	c := dialServer(t, startServer(t, srv))
 
-	if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+	if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 		t.Fatalf("WriteMessage(1) error = %v", err)
 	}
 	notif, err := c.ReadMessage()
@@ -596,7 +596,7 @@ func TestSession_NotifyDisconnectClose(t *testing.T) {
 		t.Fatalf("ReadMessage(resp 1) error = %v", err)
 	}
 
-	if err := c.WriteMessage(ldap.Message{ID: 2, Op: new(ldap.DelRequest("cn=y"))}); err != nil {
+	if err := c.WriteMessage(ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=y"}}); err != nil {
 		t.Fatalf("WriteMessage(2) error = %v", err)
 	}
 	assertDisconnectNotice(t, c, ldap.ResultUnavailable)
@@ -618,7 +618,7 @@ func TestSession_ProtocolErrors(t *testing.T) {
 			_, _ = raw.Write(mustHex(t, "04 03 66 6f 6f"))
 		},
 		"ZeroMessageID": func(_ *testing.T, raw net.Conn) {
-			_ = ldap.NewConn(raw).WriteMessage(ldap.Message{ID: 0, Op: new(ldap.DelRequest("cn=x"))})
+			_ = ldap.NewConn(raw).WriteMessage(ldap.Message{ID: 0, Op: &ldap.DelRequest{Entry: "cn=x"}})
 		},
 	}
 	for name, send := range singleMsgCases {
@@ -645,12 +645,12 @@ func TestSession_ProtocolErrors(t *testing.T) {
 		}
 		c := dialServer(t, startServer(t, srv))
 
-		if err := c.WriteMessage(ldap.Message{ID: 7, Op: new(ldap.DelRequest("cn=a"))}); err != nil {
+		if err := c.WriteMessage(ldap.Message{ID: 7, Op: &ldap.DelRequest{Entry: "cn=a"}}); err != nil {
 			t.Fatalf("WriteMessage(first) error = %v", err)
 		}
 		<-started
 
-		if err := c.WriteMessage(ldap.Message{ID: 7, Op: new(ldap.DelRequest("cn=b"))}); err != nil {
+		if err := c.WriteMessage(ldap.Message{ID: 7, Op: &ldap.DelRequest{Entry: "cn=b"}}); err != nil {
 			t.Fatalf("WriteMessage(dup) error = %v", err)
 		}
 		assertDisconnectNotice(t, c, ldap.ResultProtocolError)
@@ -686,7 +686,7 @@ func TestSession_MaxMessageSize(t *testing.T) {
 	go func() {
 		_ = c1.WriteMessage(ldap.Message{
 			ID: 1,
-			Op: new(ldap.DelRequest("cn=this-dn-exceeds-sixteen-bytes,dc=example,dc=com")),
+			Op: &ldap.DelRequest{Entry: "cn=this-dn-exceeds-sixteen-bytes,dc=example,dc=com"},
 		})
 	}()
 	assertDisconnectNotice(t, c1, ldap.ResultProtocolError)
@@ -695,7 +695,7 @@ func TestSession_MaxMessageSize(t *testing.T) {
 	c2 := dialServer(t, ln)
 	if err := c2.WriteMessage(ldap.Message{
 		ID: 1,
-		Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth(nil)},
+		Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
 	}); err != nil {
 		t.Fatalf("WriteMessage(Bind) error = %v", err)
 	}
@@ -704,7 +704,7 @@ func TestSession_MaxMessageSize(t *testing.T) {
 	}
 	if err := c2.WriteMessage(ldap.Message{
 		ID: 2,
-		Op: new(ldap.DelRequest("cn=this-dn-exceeds-sixteen-bytes,dc=example,dc=com")),
+		Op: &ldap.DelRequest{Entry: "cn=this-dn-exceeds-sixteen-bytes,dc=example,dc=com"},
 	}); err != nil {
 		t.Fatalf("WriteMessage(large after bind) error = %v", err)
 	}
@@ -729,7 +729,7 @@ func TestSession_MaxPending(t *testing.T) {
 				started <- msg.ID
 				<-ctx.Done()
 			case *ldap.AbandonRequest:
-				sess.Abandon(ldap.MessageID(*op))
+				sess.Abandon(op.MessageID)
 				// Wait ensures the abandoned request finishes before the next message is read.
 				_ = sess.Wait(ctx)
 			}
@@ -747,7 +747,7 @@ func TestSession_MaxPending(t *testing.T) {
 	<-started
 
 	// Synchronous Abandon does not count toward MaxPending and frees the slot.
-	if err := c.WriteMessage(ldap.Message{ID: 2, Op: new(ldap.AbandonRequest(1))}); err != nil {
+	if err := c.WriteMessage(ldap.Message{ID: 2, Op: &ldap.AbandonRequest{MessageID: 1}}); err != nil {
 		t.Fatalf("WriteMessage(Abandon) error = %v", err)
 	}
 
@@ -866,7 +866,7 @@ func TestSession_WriteTimeout(t *testing.T) {
 	c := dialServer(t, startServer(t, srv))
 
 	// Write a request, then never read the response so net.Pipe Write blocks.
-	if err := c.WriteMessage(ldap.Message{ID: 1, Op: new(ldap.DelRequest("cn=x"))}); err != nil {
+	if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 		t.Fatalf("WriteMessage() error = %v", err)
 	}
 

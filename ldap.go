@@ -55,22 +55,14 @@ const (
 // IsValid reports whether o matches the numericoid syntax of RFC 4512,
 // section 1.4.
 func (o OID) IsValid() bool {
-	if o == "" {
-		return false
-	}
-	dots := 0
-	s := string(o)
-	for {
-		arc, rest, hasDot := strings.Cut(s, ".")
+	arcs := 0
+	for arc := range strings.SplitSeq(string(o), ".") {
 		if !isOIDNumber(arc) {
 			return false
 		}
-		if !hasDot {
-			return dots > 0
-		}
-		dots++
-		s = rest
+		arcs++
 	}
+	return arcs >= 2
 }
 
 // isOIDNumber reports whether s matches the number production of RFC 4512,

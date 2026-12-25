@@ -41,7 +41,7 @@ type operationAlts struct {
 // [AuthenticationChoice].
 type authenticationAlts struct {
 	asn1.Choice
-	Simple SimpleAuth       `asn1:"tag:0"`
+	Simple *SimpleAuth      `asn1:"tag:0"`
 	SASL   *SASLCredentials `asn1:"tag:3"`
 	asn1.Extensible
 }
@@ -278,6 +278,20 @@ func (BindRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
+func (SimpleAuth) ASN1Schema() *asn1.Schema {
+	return &asn1.Schema{
+		Name:    "SimpleAuth",
+		Builtin: asn1.BuiltinOctetString,
+	}
+}
+
+// ASN1Value implements [asn1.Valuer].
+func (a SimpleAuth) ASN1Value() (any, error) { return a.Password, nil }
+
+// SetASN1Value implements [asn1.ValueSetter].
+func (a *SimpleAuth) SetASN1Value(decode func(any) error) error { return decode(&a.Password) }
+
+// ASN1Schema implements [asn1.SchemaDefiner].
 func (SASLCredentials) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:    "SaslCredentials",
@@ -430,6 +444,12 @@ func (SearchResultReference) ASN1Schema() *asn1.Schema {
 	}
 }
 
+// ASN1Value implements [asn1.Valuer].
+func (r SearchResultReference) ASN1Value() (any, error) { return r.URIs, nil }
+
+// SetASN1Value implements [asn1.ValueSetter].
+func (r *SearchResultReference) SetASN1Value(decode func(any) error) error { return decode(&r.URIs) }
+
 // ASN1Schema implements [asn1.SchemaDefiner].
 func (ModifyOperation) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
@@ -527,6 +547,12 @@ func (DelRequest) ASN1Schema() *asn1.Schema {
 	}
 }
 
+// ASN1Value implements [asn1.Valuer].
+func (r DelRequest) ASN1Value() (any, error) { return r.Entry, nil }
+
+// SetASN1Value implements [asn1.ValueSetter].
+func (r *DelRequest) SetASN1Value(decode func(any) error) error { return decode(&r.Entry) }
+
 // ASN1Schema implements [asn1.SchemaDefiner].
 func (DelResponse) ASN1Schema() *asn1.Schema {
 	s := Result{}.ASN1Schema()
@@ -593,6 +619,12 @@ func (AbandonRequest) ASN1Schema() *asn1.Schema {
 	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 16}}
 	return s
 }
+
+// ASN1Value implements [asn1.Valuer].
+func (r AbandonRequest) ASN1Value() (any, error) { return r.MessageID, nil }
+
+// SetASN1Value implements [asn1.ValueSetter].
+func (r *AbandonRequest) SetASN1Value(decode func(any) error) error { return decode(&r.MessageID) }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
 func (ExtendedRequest) ASN1Schema() *asn1.Schema {

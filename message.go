@@ -15,9 +15,9 @@ type Message struct {
 	Controls []Control
 }
 
-// Operation is an LDAP protocol operation carried in a [Message].
-// All concrete implementations are pointer types.
-// Unknown extensible operations decode as nil.
+// Operation is an LDAP protocol operation carried in a [Message]. All concrete
+// implementations are pointer types. Unknown extensible operations decode as
+// nil.
 type Operation interface {
 	isOperation(_ asn1.ChoiceOf[operationAlts])
 }
@@ -43,14 +43,16 @@ type BindRequest struct {
 }
 
 // AuthenticationChoice is the authentication method in a [BindRequest]
-// (RFC 4511, section 4.2). Implementations are [SimpleAuth] and
+// (RFC 4511, section 4.2). Implementations are [*SimpleAuth] and
 // [*SASLCredentials]. Unknown extensible alternatives decode as nil.
 type AuthenticationChoice interface {
 	isAuthenticationChoice(_ asn1.ChoiceOf[authenticationAlts])
 }
 
 // SimpleAuth is simple password authentication for a [BindRequest].
-type SimpleAuth []byte
+type SimpleAuth struct {
+	Password []byte
+}
 
 // SASLCredentials holds SASL authentication credentials for a [BindRequest].
 type SASLCredentials struct {
@@ -58,7 +60,7 @@ type SASLCredentials struct {
 	Credentials []byte
 }
 
-func (SimpleAuth) isAuthenticationChoice(asn1.ChoiceOf[authenticationAlts])       {}
+func (*SimpleAuth) isAuthenticationChoice(asn1.ChoiceOf[authenticationAlts])      {}
 func (*SASLCredentials) isAuthenticationChoice(asn1.ChoiceOf[authenticationAlts]) {}
 
 // BindResponse is the server response to a [BindRequest] (RFC 4511,
@@ -153,8 +155,10 @@ type SearchResultDone struct {
 }
 
 // SearchResultReference carries referral URIs for a [SearchRequest] (RFC 4511,
-// section 4.5.3). It must be non-empty when encoded.
-type SearchResultReference []URI
+// section 4.5.3). URIs must be non-empty when encoded.
+type SearchResultReference struct {
+	URIs []URI
+}
 
 // ModifyOperation specifies the kind of attribute change in a [ModifyChange]
 // (RFC 4511, section 4.6).
@@ -216,7 +220,9 @@ type AddResponse struct {
 
 // DelRequest deletes the named leaf entry from the directory (RFC 4511,
 // section 4.8).
-type DelRequest DN
+type DelRequest struct {
+	Entry DN
+}
 
 // DelResponse is the server response to a [DelRequest] (RFC 4511,
 // section 4.8).
@@ -254,7 +260,9 @@ type CompareResponse struct {
 
 // AbandonRequest cancels an in-progress operation identified by its [MessageID]
 // (RFC 4511, section 4.11).
-type AbandonRequest MessageID
+type AbandonRequest struct {
+	MessageID MessageID
+}
 
 // ExtendedRequest invokes an extended operation identified by Name (RFC 4511,
 // section 4.12).
@@ -278,27 +286,27 @@ type IntermediateResponse struct {
 	Value []byte
 }
 
-func (*BindRequest) isOperation(asn1.ChoiceOf[operationAlts])          {}
-func (*BindResponse) isOperation(asn1.ChoiceOf[operationAlts])         {}
-func (*UnbindRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
-func (*SearchRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
-func (*SearchResultEntry) isOperation(asn1.ChoiceOf[operationAlts])    {}
-func (*SearchResultDone) isOperation(asn1.ChoiceOf[operationAlts])     {}
+func (*BindRequest) isOperation(asn1.ChoiceOf[operationAlts])           {}
+func (*BindResponse) isOperation(asn1.ChoiceOf[operationAlts])          {}
+func (*UnbindRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
+func (*SearchRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
+func (*SearchResultEntry) isOperation(asn1.ChoiceOf[operationAlts])     {}
+func (*SearchResultDone) isOperation(asn1.ChoiceOf[operationAlts])      {}
 func (*SearchResultReference) isOperation(asn1.ChoiceOf[operationAlts]) {}
-func (*ModifyRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
-func (*ModifyResponse) isOperation(asn1.ChoiceOf[operationAlts])       {}
-func (*AddRequest) isOperation(asn1.ChoiceOf[operationAlts])           {}
-func (*AddResponse) isOperation(asn1.ChoiceOf[operationAlts])          {}
-func (*DelRequest) isOperation(asn1.ChoiceOf[operationAlts])           {}
-func (*DelResponse) isOperation(asn1.ChoiceOf[operationAlts])          {}
-func (*ModifyDNRequest) isOperation(asn1.ChoiceOf[operationAlts])      {}
-func (*ModifyDNResponse) isOperation(asn1.ChoiceOf[operationAlts])     {}
-func (*CompareRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
-func (*CompareResponse) isOperation(asn1.ChoiceOf[operationAlts])      {}
-func (*AbandonRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
-func (*ExtendedRequest) isOperation(asn1.ChoiceOf[operationAlts])      {}
-func (*ExtendedResponse) isOperation(asn1.ChoiceOf[operationAlts])     {}
-func (*IntermediateResponse) isOperation(asn1.ChoiceOf[operationAlts]) {}
+func (*ModifyRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
+func (*ModifyResponse) isOperation(asn1.ChoiceOf[operationAlts])        {}
+func (*AddRequest) isOperation(asn1.ChoiceOf[operationAlts])            {}
+func (*AddResponse) isOperation(asn1.ChoiceOf[operationAlts])           {}
+func (*DelRequest) isOperation(asn1.ChoiceOf[operationAlts])            {}
+func (*DelResponse) isOperation(asn1.ChoiceOf[operationAlts])           {}
+func (*ModifyDNRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
+func (*ModifyDNResponse) isOperation(asn1.ChoiceOf[operationAlts])      {}
+func (*CompareRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
+func (*CompareResponse) isOperation(asn1.ChoiceOf[operationAlts])       {}
+func (*AbandonRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
+func (*ExtendedRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
+func (*ExtendedResponse) isOperation(asn1.ChoiceOf[operationAlts])      {}
+func (*IntermediateResponse) isOperation(asn1.ChoiceOf[operationAlts])  {}
 
 func (*BindRequest) isRequest()     {}
 func (*UnbindRequest) isRequest()   {}

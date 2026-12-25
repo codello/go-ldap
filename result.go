@@ -8,6 +8,28 @@ import (
 // ResultCode is the status code in an LDAP [Result] (RFC 4511, section 4.1.9).
 type ResultCode int
 
+// Result is the common result structure returned by LDAP operations
+// (LDAPResult in RFC 4511, section 4.1.9).
+type Result struct {
+	Code              ResultCode
+	MatchedDN         DN
+	DiagnosticMessage string
+	Referral          []URI
+}
+
+// Error is an error carrying an LDAP [Result].
+type Error struct {
+	Result
+}
+
+// Error implements the [error] interface.
+func (e *Error) Error() string {
+	if e.DiagnosticMessage != "" {
+		return fmt.Sprintf("ldap: %s (%d): %s", e.Code, e.Code, e.DiagnosticMessage)
+	}
+	return fmt.Sprintf("ldap: %s (%d)", e.Code, e.Code)
+}
+
 // Result codes defined in RFC 4511, Appendix B.
 const (
 	ResultSuccess                      ResultCode = 0
@@ -102,26 +124,4 @@ func (c ResultCode) String() string {
 		}
 	}
 	return "ResultCode(" + strconv.Itoa(int(c)) + ")"
-}
-
-// Result is the common result structure returned by LDAP operations
-// (LDAPResult in RFC 4511, section 4.1.9).
-type Result struct {
-	Code              ResultCode
-	MatchedDN         DN
-	DiagnosticMessage string
-	Referral          []URI
-}
-
-// Error is an error carrying an LDAP [Result].
-type Error struct {
-	Result
-}
-
-// Error implements the [error] interface.
-func (e *Error) Error() string {
-	if e.DiagnosticMessage != "" {
-		return fmt.Sprintf("ldap: %s (%d): %s", e.Code, e.Code, e.DiagnosticMessage)
-	}
-	return fmt.Sprintf("ldap: %s (%d)", e.Code, e.Code)
 }

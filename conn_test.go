@@ -29,7 +29,7 @@ func TestConn_RoundTripAndEOF(t *testing.T) {
 			Op: &ldap.BindRequest{
 				Version:        3,
 				Name:           "cn=admin",
-				Authentication: ldap.SimpleAuth("secret"),
+				Authentication: &ldap.SimpleAuth{Password: []byte("secret")},
 			},
 		},
 		{
@@ -216,7 +216,7 @@ func TestConn_MaxMessageSize(t *testing.T) {
 			Op: &ldap.BindRequest{
 				Version:        3,
 				Name:           "cn=admin,dc=example,dc=com",
-				Authentication: ldap.SimpleAuth("a-longer-secret-password"),
+				Authentication: &ldap.SimpleAuth{Password: []byte("a-longer-secret-password")},
 			},
 		}
 
@@ -390,7 +390,7 @@ func TestConn_Upgrade(t *testing.T) {
 			Op: &ldap.BindRequest{
 				Version:        3,
 				Name:           "cn=alice",
-				Authentication: ldap.SimpleAuth("secret"),
+				Authentication: &ldap.SimpleAuth{Password: []byte("secret")},
 			},
 		}
 
