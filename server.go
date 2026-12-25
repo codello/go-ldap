@@ -17,6 +17,15 @@ import (
 var ErrServerClosed = errors.New("ldap: server closed")
 
 // Handler responds to an LDAP [Message].
+//
+// ServeLDAP receives a ctx carrying the [*Session] and [*Server] (see
+// [SessionFromContext] and [ServerFromContext]). The ctx is canceled when the
+// request is abandoned or the session closes.
+//
+// Asynchronous requests run concurrently in separate goroutines; synchronous
+// requests run on the session's read loop (see [Server.Synchronous]).
+// A panic in ServeLDAP is recovered, logged to [Server.ErrorLog], and closes
+// the session.
 type Handler interface {
 	ServeLDAP(ctx context.Context, w ResponseWriter, msg Message)
 }
@@ -30,10 +39,11 @@ func (f HandlerFunc) ServeLDAP(ctx context.Context, w ResponseWriter, msg Messag
 }
 
 // ResponseWriter writes LDAP responses for a single client request.
+// It must not be used after [Handler.ServeLDAP] returns.
 type ResponseWriter interface {
 	// SendResponse writes resp with optional controls using the request's
-	// message ID. If the request has been abandoned, SendResponse writes
-	// nothing and returns [ErrRequestAbandoned].
+	// message ID. It returns [ErrRequestAbandoned] if the request was
+	// abandoned and [ErrSessionClosed] if the session has closed.
 	SendResponse(resp Response, controls ...Control) error
 }
 
@@ -63,20 +73,19 @@ type Server struct {
 	Synchronous func(msg Message) bool
 
 	// SessionLimits optionally returns per-session resource limits and
-	// timeouts. It is called before reading each message and before writing
-	// outgoing messages, so implementations should be fast. If nil,
-	// [DefaultLimits] is used. Any zero field in the returned [Limits] falls
-	// back to [DefaultLimits]; negative values disable the limit.
+	// timeouts. It is called frequently on active sessions, so implementations
+	// should be fast. If nil, [DefaultLimits] is used.
 	SessionLimits func(s *Session) Limits
 
 	// BaseContext optionally specifies a function that returns the base context
 	// for incoming sessions on this server. If nil, [context.Background] is
-	// used.
+	// used. BaseContext must return a non-nil context.
 	BaseContext func(net.Listener) context.Context
 
 	// SessionContext optionally specifies a function that modifies the context
-	// used for a new session. The provided ctx is derived from BaseContext and
-	// carries the [*Session] and [*Server].
+	// used for a new session. The provided ctx is derived from BaseContext,
+	// carries the [*Session] and [*Server], and is canceled when the session
+	// closes. SessionContext must return a non-nil context.
 	SessionContext func(ctx context.Context, s *Session) context.Context
 
 	// ErrorLog specifies an optional logger for server errors and recovered
@@ -154,7 +163,7 @@ func (s *Server) ServeTLS(l net.Listener, certFile, keyFile string) error {
 }
 
 // Serve accepts incoming connections on l and serves each in its own goroutine.
-// Serve always returns a non-nil error. After [Server.Shutdown] or
+// Serve always returns a non-nil error and closes l. After [Server.Shutdown] or
 // [Server.Close], the returned error is [ErrServerClosed].
 func (s *Server) Serve(l net.Listener) error {
 	ln := &onceCloseListener{Listener: l}
@@ -215,12 +224,12 @@ func (s *Server) Serve(l net.Listener) error {
 
 // Shutdown gracefully shuts down the server without interrupting active
 // requests. It closes all open listeners, stops reading new requests on active
-// sessions, runs functions registered with [Server.RegisterOnShutdown], waits
-// for in-flight requests to complete, sends a Notice of Disconnection with
-// [ResultUnavailable], and closes each session.
+// sessions, waits for in-flight requests to complete, sends each session a
+// Notice of Disconnection with [ResultUnavailable], and closes the sessions.
 //
-// If ctx expires before shutdown completes, Shutdown returns ctx's error and
-// leaves remaining sessions open until [Server.Close] is called.
+// Shutdown returns any error from closing listeners, or ctx's error if ctx
+// expires before all sessions close. Once Shutdown is called, the server
+// cannot be reused.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.inShutdown.Store(true)
 
@@ -261,7 +270,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 // Close immediately closes all active listeners and sessions without sending a
-// Notice of Disconnection or waiting for in-flight requests.
+// Notice of Disconnection or waiting for in-flight requests. Close returns any
+// error from closing listeners.
 func (s *Server) Close() error {
 	s.inShutdown.Store(true)
 
@@ -281,7 +291,8 @@ func (s *Server) Close() error {
 }
 
 // RegisterOnShutdown registers a function to call when [Server.Shutdown] begins.
-// Each registered function is called in its own goroutine.
+// Each function runs in its own goroutine; Shutdown does not wait for it to
+// return. Registered functions are not called by [Server.Close].
 // RegisterOnShutdown panics if f is nil.
 func (s *Server) RegisterOnShutdown(f func()) {
 	if f == nil {

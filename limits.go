@@ -22,9 +22,8 @@ type Limits struct {
 	MaxMessageSize int
 
 	// MaxPending is the maximum number of concurrent asynchronous requests
-	// allowed on a session. Synchronous requests (such as Bind, Unbind,
-	// Abandon, and StartTLS) do not count toward this limit. Exceeding it
-	// disconnects the session with [ResultUnavailable].
+	// allowed on a session. Synchronous requests do not count toward this
+	// limit. Exceeding it disconnects the session with [ResultUnavailable].
 	MaxPending int
 
 	// IdleTimeout is the maximum time a session may remain idle between
@@ -33,7 +32,8 @@ type Limits struct {
 	IdleTimeout time.Duration
 
 	// ReadTimeout is the maximum time allowed to read the remainder of a
-	// message after its first byte arrives.
+	// message after its first byte arrives, and to complete the initial TLS
+	// handshake on a TLS listener.
 	ReadTimeout time.Duration
 
 	// WriteTimeout is the maximum time allowed to write a single outgoing

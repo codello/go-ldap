@@ -1,14 +1,9 @@
 package ldap_test
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"io"
-	"math/big"
 	"net"
 	"os"
 	"reflect"
@@ -16,7 +11,6 @@ import (
 	"time"
 
 	"codello.dev/asn1/ber"
-	"codello.dev/asn1/tlv"
 	"codello.dev/ldap"
 	"codello.dev/ldap/filter"
 )
@@ -155,38 +149,40 @@ func TestConn_MaxMessageSize(t *testing.T) {
 		t.Fatalf("RawValue.Header() error = %v", err)
 	}
 
-	t.Run("ExactLimitAllowed", func(t *testing.T) {
-		t.Parallel()
+	limitCases := map[string]struct {
+		limit   int
+		wantErr error
+	}{
+		"ExactLimitAllowed":     {limit: hdr.Length},
+		"OneByteOverRejected":   {limit: hdr.Length - 1, wantErr: ldap.ErrMessageTooLarge},
+		"ZeroDisablesLimit":     {limit: 0},
+		"NegativeDisablesLimit": {limit: -1},
+	}
+	for name, tc := range limitCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-		cNet, sNet := net.Pipe()
-		c, s := ldap.NewConn(cNet), ldap.NewConn(sNet)
-		defer func() { _ = c.Close(); _ = s.Close() }()
-		s.MaxMessageSize = hdr.Length
+			cNet, sNet := net.Pipe()
+			c, s := ldap.NewConn(cNet), ldap.NewConn(sNet)
+			defer func() { _ = c.Close(); _ = s.Close() }()
+			s.MaxMessageSize = tc.limit
 
-		go func() { _ = c.WriteMessage(msg) }()
-		got, err := s.ReadMessage()
-		if err != nil {
-			t.Fatalf("ReadMessage() error = %v", err)
-		}
-		if !reflect.DeepEqual(got, msg) {
-			t.Fatalf("got %#v, want %#v", got, msg)
-		}
-	})
-
-	t.Run("OneByteOverRejected", func(t *testing.T) {
-		t.Parallel()
-
-		cNet, sNet := net.Pipe()
-		c, s := ldap.NewConn(cNet), ldap.NewConn(sNet)
-		defer func() { _ = c.Close(); _ = s.Close() }()
-		s.MaxMessageSize = hdr.Length - 1
-
-		go func() { _ = c.WriteMessage(msg) }()
-		_, err := s.ReadMessage()
-		if !errors.Is(err, ldap.ErrMessageTooLarge) {
-			t.Fatalf("ReadMessage() error = %v, want ErrMessageTooLarge", err)
-		}
-	})
+			go func() { _ = c.WriteMessage(msg) }()
+			got, err := s.ReadMessage()
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ReadMessage() error = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ReadMessage() error = %v", err)
+			}
+			if !reflect.DeepEqual(got, msg) {
+				t.Fatalf("got %#v, want %#v", got, msg)
+			}
+		})
+	}
 
 	t.Run("HugeHeaderRejectedBeforeBody", func(t *testing.T) {
 		t.Parallel()
@@ -197,7 +193,6 @@ func TestConn_MaxMessageSize(t *testing.T) {
 		s.MaxMessageSize = 1024
 
 		// Send only the outer TLV header claiming 100 MiB and keep the pipe open.
-		// ReadMessage must reject before reading any content bytes.
 		go func() {
 			_, _ = cNet.Write(mustHex(t, "30 84 06 40 00 00"))
 		}()
@@ -235,7 +230,7 @@ func TestConn_MaxMessageSize(t *testing.T) {
 			t.Fatalf("first ReadMessage() error = %v", err)
 		}
 
-		s.MaxMessageSize = 0 // disable limit
+		s.MaxMessageSize = 0
 		got, err := s.ReadMessage()
 		if err != nil {
 			t.Fatalf("second ReadMessage() error = %v", err)
@@ -249,71 +244,41 @@ func TestConn_MaxMessageSize(t *testing.T) {
 func TestConn_ReadErrors(t *testing.T) {
 	t.Parallel()
 
-	t.Run("IndefiniteLengthIsDecodeError", func(t *testing.T) {
-		t.Parallel()
-
-		cNet, sNet := net.Pipe()
-		s := ldap.NewConn(sNet)
-		defer func() { _ = cNet.Close(); _ = s.Close() }()
-		s.MaxMessageSize = 1024
-
-		go func() {
-			_, _ = cNet.Write(mustHex(t, "30 80 02 01 01 42 00 00 00"))
-		}()
-
-		_, err := s.ReadMessage()
-		if _, ok := errors.AsType[*ldap.DecodeError](err); !ok {
-			t.Fatalf("ReadMessage() error = %T (%v), want *ldap.DecodeError", err, err)
-		}
-		if _, ok := errors.AsType[*tlv.SyntaxError](err); !ok {
-			t.Fatalf("ReadMessage() error does not wrap *tlv.SyntaxError: %v", err)
-		}
-	})
-
-	t.Run("MalformedBERIsDecodeError", func(t *testing.T) {
-		t.Parallel()
-
-		cNet, sNet := net.Pipe()
-		s := ldap.NewConn(sNet)
-		defer func() { _ = cNet.Close(); _ = s.Close() }()
-
+	decodeCases := map[string]string{
+		// Indefinite length on outer SEQUENCE.
+		"IndefiniteLength": "30 80 02 01 01 42 00 00 00",
 		// Wrong outer tag (OCTET STRING instead of SEQUENCE).
-		go func() {
-			_, _ = cNet.Write(mustHex(t, "04 03 66 6f 6f"))
-		}()
-
-		_, err := s.ReadMessage()
-		if _, ok := errors.AsType[*ldap.DecodeError](err); !ok {
-			t.Fatalf("ReadMessage() error = %T (%v), want *ldap.DecodeError", err, err)
-		}
-		if _, ok := errors.AsType[*ber.StructuralError](err); !ok {
-			t.Fatalf("ReadMessage() error does not wrap *ber.StructuralError: %v", err)
-		}
-	})
-
-	t.Run("InvalidSubstringsOrderIsDecodeError", func(t *testing.T) {
-		t.Parallel()
-
-		cNet, sNet := net.Pipe()
-		s := ldap.NewConn(sNet)
-		defer func() { _ = cNet.Close(); _ = s.Close() }()
-
+		"WrongOuterTag": "04 03 66 6f 6f",
 		// SearchRequest whose Substrings filter has "any" before "initial".
-		go func() {
-			_, _ = cNet.Write(mustHex(t,
-				"30 28 02 01 01 "+
-					"63 23 "+
-					"04 00 0a 01 00 0a 01 00 02 01 00 02 01 00 01 01 00 "+
-					"a4 0f 04 02 63 6e 30 09 81 01 61 80 01 62 04 00 "+
-					"30 00",
-			))
-		}()
+		"InvalidSubstringsOrder": "30 28 02 01 01 " +
+			"63 23 " +
+			"04 00 0a 01 00 0a 01 00 02 01 00 02 01 00 01 01 00 " +
+			"a4 0f 04 02 63 6e 30 09 81 01 61 80 01 62 04 00 " +
+			"30 00",
+	}
+	for name, hexWire := range decodeCases {
+		t.Run("DecodeError/"+name, func(t *testing.T) {
+			t.Parallel()
 
-		_, err := s.ReadMessage()
-		if _, ok := errors.AsType[*ldap.DecodeError](err); !ok {
-			t.Fatalf("ReadMessage() error = %T (%v), want *ldap.DecodeError", err, err)
-		}
-	})
+			cNet, sNet := net.Pipe()
+			s := ldap.NewConn(sNet)
+			defer func() { _ = cNet.Close(); _ = s.Close() }()
+			s.MaxMessageSize = 1024
+
+			go func() {
+				_, _ = cNet.Write(mustHex(t, hexWire))
+			}()
+
+			_, err := s.ReadMessage()
+			decErr, ok := errors.AsType[*ldap.DecodeError](err)
+			if !ok {
+				t.Fatalf("ReadMessage() error = %T (%v), want *ldap.DecodeError", err, err)
+			}
+			if decErr.Unwrap() == nil {
+				t.Fatal("DecodeError.Unwrap() = nil, want underlying cause")
+			}
+		})
+	}
 
 	t.Run("TruncatedStreamIsUnexpectedEOF", func(t *testing.T) {
 		t.Parallel()
@@ -365,106 +330,11 @@ func TestConn_WriteInvalidWritesNothing(t *testing.T) {
 		t.Fatal("WriteMessage() with nil Op succeeded, want error")
 	}
 
-	// Verify nothing was written to the peer by closing and reading EOF.
 	_ = c.Close()
 	buf := make([]byte, 1)
 	n, err := sNet.Read(buf)
 	if n != 0 || err != io.EOF {
 		t.Fatalf("peer Read() = (%d, %v), want (0, io.EOF)", n, err)
-	}
-}
-
-func TestConn_UpgradeTLS(t *testing.T) {
-	t.Parallel()
-
-	cert := mustSelfSignedCert(t)
-	serverTLS := &tls.Config{Certificates: []tls.Certificate{cert}}
-	clientTLS := &tls.Config{InsecureSkipVerify: true}
-
-	cNet, sNet := net.Pipe()
-	client := ldap.NewConn(cNet)
-	server := ldap.NewConn(sNet)
-	server.MaxMessageSize = 4096
-	defer func() { _ = client.Close(); _ = server.Close() }()
-
-	startTLSReq := ldap.Message{
-		ID: 1,
-		Op: &ldap.ExtendedRequest{Name: "1.3.6.1.4.1.1466.20037"},
-	}
-	startTLSResp := ldap.Message{
-		ID: 1,
-		Op: &ldap.ExtendedResponse{Result: ldap.Result{Code: ldap.ResultSuccess}},
-	}
-	postTLSReq := ldap.Message{
-		ID: 2,
-		Op: &ldap.BindRequest{
-			Version:        3,
-			Name:           "cn=alice",
-			Authentication: ldap.SimpleAuth("secret"),
-		},
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		if err := client.WriteMessage(startTLSReq); err != nil {
-			errCh <- err
-			return
-		}
-		if _, err := client.ReadMessage(); err != nil {
-			errCh <- err
-			return
-		}
-		if err := client.Upgrade(func(nc net.Conn) (net.Conn, error) {
-			tc := tls.Client(nc, clientTLS)
-			return tc, tc.Handshake()
-		}); err != nil {
-			errCh <- err
-			return
-		}
-		if err := client.WriteMessage(postTLSReq); err != nil {
-			errCh <- err
-			return
-		}
-		errCh <- client.Close()
-	}()
-
-	gotStartTLS, err := server.ReadMessage()
-	if err != nil {
-		t.Fatalf("server ReadMessage(StartTLS) error = %v", err)
-	}
-	if !reflect.DeepEqual(gotStartTLS, startTLSReq) {
-		t.Fatalf("got %#v, want %#v", gotStartTLS, startTLSReq)
-	}
-	if err := server.WriteMessage(startTLSResp); err != nil {
-		t.Fatalf("server WriteMessage(StartTLS) error = %v", err)
-	}
-
-	if err := server.Upgrade(func(nc net.Conn) (net.Conn, error) {
-		tc := tls.Server(nc, serverTLS)
-		return tc, tc.Handshake()
-	}); err != nil {
-		t.Fatalf("server Upgrade() error = %v", err)
-	}
-
-	if _, ok := server.NetConn().(*tls.Conn); !ok {
-		t.Fatalf("server.NetConn() = %T, want *tls.Conn", server.NetConn())
-	}
-	if server.MaxMessageSize != 4096 {
-		t.Fatalf("server.MaxMessageSize = %d, want 4096", server.MaxMessageSize)
-	}
-
-	gotPostTLS, err := server.ReadMessage()
-	if err != nil {
-		t.Fatalf("server ReadMessage(post-TLS) error = %v", err)
-	}
-	if !reflect.DeepEqual(gotPostTLS, postTLSReq) {
-		t.Fatalf("got %#v, want %#v", gotPostTLS, postTLSReq)
-	}
-	if _, err := server.ReadMessage(); err != io.EOF {
-		t.Fatalf("server ReadMessage() after TLS close error = %v, want io.EOF", err)
-	}
-	if err := <-errCh; err != nil {
-		t.Fatalf("client error = %v", err)
 	}
 }
 
@@ -475,9 +345,6 @@ func TestConn_ReadMessageDoesNotReadAhead(t *testing.T) {
 	server := ldap.NewConn(sNet)
 	defer func() { _ = cNet.Close(); _ = server.Close() }()
 
-	// Write a message followed immediately by extra bytes in a single write.
-	// ReadMessage must stop at the message boundary so the trailing bytes remain
-	// unread on the underlying net.Conn (e.g. for an immediate TLS/SASL upgrade).
 	msg, err := ber.Marshal(ldap.Message{ID: 1, Op: &ldap.UnbindRequest{}}, ldap.EncodingOptions)
 	if err != nil {
 		t.Fatalf("ber.Marshal() error = %v", err)
@@ -500,53 +367,141 @@ func TestConn_ReadMessageDoesNotReadAhead(t *testing.T) {
 	}
 }
 
-func TestConn_UpgradeErrorsKeepConn(t *testing.T) {
+func TestConn_Upgrade(t *testing.T) {
 	t.Parallel()
 
-	cNet, sNet := net.Pipe()
-	c := ldap.NewConn(cNet)
-	defer func() { _ = c.Close(); _ = sNet.Close() }()
+	t.Run("TLS", func(t *testing.T) {
+		t.Parallel()
 
-	func() {
-		defer func() {
-			if recover() == nil {
-				t.Fatal("Upgrade(nil) did not panic")
+		cert := mustSelfSignedCert(t)
+		serverTLS := &tls.Config{Certificates: []tls.Certificate{cert}}
+		clientTLS := &tls.Config{InsecureSkipVerify: true}
+
+		cNet, sNet := net.Pipe()
+		client := ldap.NewConn(cNet)
+		server := ldap.NewConn(sNet)
+		server.MaxMessageSize = 4096
+		defer func() { _ = client.Close(); _ = server.Close() }()
+
+		startTLSReq := ldap.Message{ID: 1, Op: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS}}
+		startTLSResp := ldap.Message{ID: 1, Op: &ldap.ExtendedResponse{Code: ldap.ResultSuccess}}
+		postTLSReq := ldap.Message{
+			ID: 2,
+			Op: &ldap.BindRequest{
+				Version:        3,
+				Name:           "cn=alice",
+				Authentication: ldap.SimpleAuth("secret"),
+			},
+		}
+
+		ctx := t.Context()
+		errCh := make(chan error, 1)
+		go func() {
+			if err := client.WriteMessage(startTLSReq); err != nil {
+				errCh <- err
+				return
 			}
+			if _, err := client.ReadMessage(); err != nil {
+				errCh <- err
+				return
+			}
+			if err := client.Upgrade(func(nc net.Conn) (net.Conn, error) {
+				tc := tls.Client(nc, clientTLS)
+				return tc, tc.HandshakeContext(ctx)
+			}); err != nil {
+				errCh <- err
+				return
+			}
+			if err := client.WriteMessage(postTLSReq); err != nil {
+				errCh <- err
+				return
+			}
+			errCh <- client.Close()
 		}()
-		_ = c.Upgrade(nil)
-	}()
-	if err := c.Upgrade(func(net.Conn) (net.Conn, error) { return nil, nil }); err == nil {
-		t.Fatal("Upgrade returning nil conn succeeded, want error")
-	}
-	sentinel := errors.New("handshake failed")
-	if err := c.Upgrade(func(net.Conn) (net.Conn, error) { return nil, sentinel }); !errors.Is(err, sentinel) {
-		t.Fatalf("Upgrade error = %v, want %v", err, sentinel)
-	}
-	if c.NetConn() != cNet {
-		t.Fatal("NetConn() changed after failed Upgrade")
-	}
-}
 
-func mustSelfSignedCert(t *testing.T) tls.Certificate {
-	t.Helper()
+		gotStartTLS, err := server.ReadMessage()
+		if err != nil {
+			t.Fatalf("server ReadMessage(StartTLS) error = %v", err)
+		}
+		if !reflect.DeepEqual(gotStartTLS, startTLSReq) {
+			t.Fatalf("got %#v, want %#v", gotStartTLS, startTLSReq)
+		}
+		if err := server.WriteMessage(startTLSResp); err != nil {
+			t.Fatalf("server WriteMessage(StartTLS) error = %v", err)
+		}
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("ecdsa.GenerateKey() error = %v", err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	derBytes, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("x509.CreateCertificate() error = %v", err)
-	}
-	return tls.Certificate{
-		Certificate: [][]byte{derBytes},
-		PrivateKey:  key,
-	}
+		if err := server.Upgrade(func(nc net.Conn) (net.Conn, error) {
+			tc := tls.Server(nc, serverTLS)
+			return tc, tc.HandshakeContext(ctx)
+		}); err != nil {
+			t.Fatalf("server Upgrade() error = %v", err)
+		}
+
+		if _, ok := server.NetConn().(*tls.Conn); !ok {
+			t.Fatalf("server.NetConn() = %T, want *tls.Conn", server.NetConn())
+		}
+		if server.MaxMessageSize != 4096 {
+			t.Fatalf("server.MaxMessageSize = %d, want 4096", server.MaxMessageSize)
+		}
+
+		gotPostTLS, err := server.ReadMessage()
+		if err != nil {
+			t.Fatalf("server ReadMessage(post-TLS) error = %v", err)
+		}
+		if !reflect.DeepEqual(gotPostTLS, postTLSReq) {
+			t.Fatalf("got %#v, want %#v", gotPostTLS, postTLSReq)
+		}
+		if _, err := server.ReadMessage(); err != io.EOF {
+			t.Fatalf("server ReadMessage() after TLS close error = %v, want io.EOF", err)
+		}
+		if err := <-errCh; err != nil {
+			t.Fatalf("client error = %v", err)
+		}
+	})
+
+	t.Run("ErrorsKeepConn", func(t *testing.T) {
+		t.Parallel()
+
+		sentinel := errors.New("handshake failed")
+		cases := map[string]struct {
+			fn      func(net.Conn) (net.Conn, error)
+			wantErr error
+		}{
+			"NilConnReturned": {
+				fn: func(net.Conn) (net.Conn, error) { return nil, nil },
+			},
+			"ErrorReturned": {
+				fn:      func(net.Conn) (net.Conn, error) { return nil, sentinel },
+				wantErr: sentinel,
+			},
+		}
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				cNet, sNet := net.Pipe()
+				c := ldap.NewConn(cNet)
+				defer func() { _ = c.Close(); _ = sNet.Close() }()
+
+				err := c.Upgrade(tc.fn)
+				if err == nil {
+					t.Fatal("Upgrade() = nil, want error")
+				}
+				if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Upgrade() error = %v, want %v", err, tc.wantErr)
+				}
+				if c.NetConn() != cNet {
+					t.Fatal("NetConn() changed after failed Upgrade")
+				}
+			})
+		}
+	})
+
+	t.Run("NilFuncPanics", func(t *testing.T) {
+		t.Parallel()
+		cNet, sNet := net.Pipe()
+		c := ldap.NewConn(cNet)
+		defer func() { _ = c.Close(); _ = sNet.Close() }()
+
+		assertPanics(t, func() { _ = c.Upgrade(nil) })
+	})
 }

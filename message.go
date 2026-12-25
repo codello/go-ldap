@@ -16,6 +16,7 @@ type Message struct {
 }
 
 // Operation is an LDAP protocol operation carried in a [Message].
+// All concrete implementations are pointer types.
 // Unknown extensible operations decode as nil.
 type Operation interface {
 	isOperation(_ asn1.ChoiceOf[operationAlts])
@@ -42,7 +43,8 @@ type BindRequest struct {
 }
 
 // AuthenticationChoice is the authentication method in a [BindRequest]
-// (RFC 4511, section 4.2). Unknown extensible alternatives decode as nil.
+// (RFC 4511, section 4.2). Implementations are [SimpleAuth] and
+// [*SASLCredentials]. Unknown extensible alternatives decode as nil.
 type AuthenticationChoice interface {
 	isAuthenticationChoice(_ asn1.ChoiceOf[authenticationAlts])
 }
@@ -150,8 +152,8 @@ type SearchResultDone struct {
 	Result
 }
 
-// SearchResultReference carries referral URIs for an unexplored area of a
-// [SearchRequest] (RFC 4511, section 4.5.3). It must contain at least one URI.
+// SearchResultReference carries referral URIs for a [SearchRequest] (RFC 4511,
+// section 4.5.3). It must be non-empty when encoded.
 type SearchResultReference []URI
 
 // ModifyOperation specifies the kind of attribute change in a [ModifyChange]

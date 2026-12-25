@@ -1,5 +1,8 @@
 // Package ldap implements the Lightweight Directory Access Protocol (LDAP)
 // version 3 as specified in RFC 4511.
+//
+// Across wire types, optional []byte fields treat nil as absent and a non-nil
+// empty slice as an empty value.
 package ldap
 
 import (
@@ -18,9 +21,8 @@ var encodingOptions = asn1.JoinOptions(
 	ber.WithTrueByte(0xFF),
 )
 
-// EncodingOptions is an [asn1.Option] that sets the BER encoding options
-// required by RFC 4511, section 5.1: definite length encoding, primitive string
-// encodings, and 0xFF for BOOLEAN TRUE.
+// EncodingOptions is an [asn1.Option] that configures BER encoding per
+// RFC 4511, section 5.1.
 var EncodingOptions asn1.Option = &encodingOptions
 
 // MessageID identifies an LDAP request and its responses (RFC 4511,
@@ -28,7 +30,7 @@ var EncodingOptions asn1.Option = &encodingOptions
 type MessageID uint32
 
 // DN is a Distinguished Name in RFC 4514 string form (LDAPDN in RFC 4511,
-// section 4.1.3). A DN value can hold text that is not syntactically valid.
+// section 4.1.3).
 type DN string
 
 // RDN is a Relative Distinguished Name in RFC 4514 string form

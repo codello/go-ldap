@@ -2,24 +2,14 @@ package ldap_test
 
 import (
 	"bytes"
-	"encoding/hex"
+	"fmt"
 	"reflect"
-	"strings"
 	"testing"
 
 	"codello.dev/asn1/ber"
 	"codello.dev/ldap"
 	"codello.dev/ldap/filter"
 )
-
-func mustHex(t *testing.T, s string) []byte {
-	t.Helper()
-	b, err := hex.DecodeString(strings.ReplaceAll(strings.ReplaceAll(s, " ", ""), "\n", ""))
-	if err != nil {
-		t.Fatalf("invalid hex %q: %v", s, err)
-	}
-	return b
-}
 
 func TestMessage_WireRoundTrip(t *testing.T) {
 	t.Parallel()
@@ -423,51 +413,60 @@ func TestMessage_SimpleAuthNil(t *testing.T) {
 func TestMessage_BERProfile(t *testing.T) {
 	t.Parallel()
 
-	t.Run("NonMinimalDefiniteLengthAccepted", func(t *testing.T) {
+	t.Run("Accepted", func(t *testing.T) {
 		t.Parallel()
-		// UnbindRequest with long-form definite length 0x81 0x05 (permitted by RFC 4511 §5.1).
-		wire := mustHex(t, "30 81 05 02 01 02 42 00")
-		var msg ldap.Message
-		if err := ber.Unmarshal(wire, &msg, ldap.EncodingOptions); err != nil {
-			t.Fatalf("Unmarshal() error = %v", err)
+		cases := map[string]struct {
+			wire string
+			want ldap.Message
+		}{
+			"NonMinimalDefiniteLength": {
+				// UnbindRequest with long-form definite length 0x81 0x05 (RFC 4511 §5.1).
+				wire: "30 81 05 02 01 02 42 00",
+				want: ldap.Message{ID: 2, Op: &ldap.UnbindRequest{}},
+			},
+			"ExplicitDefaultCriticalityFalse": {
+				wire: "30 0f 02 01 01 42 00 a0 08 30 06 04 01 31 01 01 00",
+				want: ldap.Message{
+					ID:       1,
+					Op:       &ldap.UnbindRequest{},
+					Controls: []ldap.Control{{Type: "1"}},
+				},
+			},
 		}
-		if msg.ID != 2 {
-			t.Errorf("ID = %d, want 2", msg.ID)
-		}
-		if _, ok := msg.Op.(*ldap.UnbindRequest); !ok {
-			t.Errorf("Op = %T, want *ldap.UnbindRequest", msg.Op)
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				var got ldap.Message
+				if err := ber.Unmarshal(mustHex(t, tc.wire), &got, ldap.EncodingOptions); err != nil {
+					t.Fatalf("Unmarshal() error = %v", err)
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("Unmarshal() = %#v, want %#v", got, tc.want)
+				}
+			})
 		}
 	})
 
-	t.Run("ExplicitDefaultCriticalityFalseAccepted", func(t *testing.T) {
+	t.Run("Rejected", func(t *testing.T) {
 		t.Parallel()
-		wire := mustHex(t, "30 0f 02 01 01 42 00 a0 08 30 06 04 01 31 01 01 00")
-		var msg ldap.Message
-		if err := ber.Unmarshal(wire, &msg, ldap.EncodingOptions); err != nil {
-			t.Fatalf("Unmarshal() error = %v", err)
+		cases := map[string]string{
+			// Indefinite length on outer SEQUENCE.
+			"IndefiniteLength": "30 80 02 01 02 42 00 00 00",
+			// Constructed OCTET STRING for BindRequest.name.
+			"ConstructedString": "30 0e 02 01 01 60 09 02 01 03 24 02 04 00 80 00",
+			// BOOLEAN TRUE encoded as 0x01 instead of 0xFF in Control.criticality.
+			"BooleanTrueNot0xFF": "30 0f 02 01 01 42 00 a0 08 30 06 04 01 31 01 01 01",
 		}
-		if len(msg.Controls) != 1 || msg.Controls[0].Type != "1" || msg.Controls[0].Criticality {
-			t.Errorf("Controls = %+v, want [{Type:1 Criticality:false}]", msg.Controls)
+		for name, hexWire := range cases {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				var msg ldap.Message
+				if err := ber.Unmarshal(mustHex(t, hexWire), &msg, ldap.EncodingOptions); err == nil {
+					t.Errorf("Unmarshal() = nil, want error for %s", name)
+				}
+			})
 		}
 	})
-
-	rejected := map[string]string{
-		// Indefinite length on outer SEQUENCE.
-		"IndefiniteLength": "30 80 02 01 02 42 00 00 00",
-		// Constructed OCTET STRING for BindRequest.name.
-		"ConstructedString": "30 0e 02 01 01 60 09 02 01 03 24 02 04 00 80 00",
-		// BOOLEAN TRUE encoded as 0x01 instead of 0xFF in Control.criticality.
-		"BooleanTrueNot0xFF": "30 0f 02 01 01 42 00 a0 08 30 06 04 01 31 01 01 01",
-	}
-	for name, hexWire := range rejected {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			var msg ldap.Message
-			if err := ber.Unmarshal(mustHex(t, hexWire), &msg, ldap.EncodingOptions); err == nil {
-				t.Errorf("Unmarshal() = nil, want error for %s", name)
-			}
-		})
-	}
 }
 
 func TestMessage_Constraints(t *testing.T) {
@@ -480,11 +479,19 @@ func TestMessage_Constraints(t *testing.T) {
 			"BindVersionZero":   {ID: 1, Op: &ldap.BindRequest{Version: 0, Authentication: ldap.SimpleAuth{}}},
 			"BindVersion128":    {ID: 1, Op: &ldap.BindRequest{Version: 128, Authentication: ldap.SimpleAuth{}}},
 			"AbandonIDOverflow": {ID: 1, Op: new(ldap.AbandonRequest(1 << 31))},
-			"EmptyReferralSlice": {
+			"EmptyReferral": {
 				ID: 1,
-				Op: &ldap.BindResponse{
-					Code:     ldap.ResultReferral,
-					Referral: []ldap.URI{},
+				Op: &ldap.BindResponse{Code: ldap.ResultReferral, Referral: []ldap.URI{}},
+			},
+			"EmptySearchResultReference": {
+				ID: 1,
+				Op: &ldap.SearchResultReference{},
+			},
+			"EmptyAttributeValues": {
+				ID: 1,
+				Op: &ldap.AddRequest{
+					Entry:      "cn=a",
+					Attributes: []ldap.Attribute{{Type: "cn"}},
 				},
 			},
 		}
@@ -492,7 +499,7 @@ func TestMessage_Constraints(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				if _, err := ber.Marshal(msg, ldap.EncodingOptions); err == nil {
-					t.Errorf("Marshal() = nil, want constraint error")
+					t.Error("Marshal() = nil, want constraint error")
 				}
 			})
 		}
@@ -513,13 +520,17 @@ func TestMessage_Constraints(t *testing.T) {
 			"NegativeAbandonID": "30 06 02 01 01 50 01 ff",
 			// Empty Referral SEQUENCE ([3] length 0)
 			"EmptyReferral": "30 0e 02 01 01 61 09 0a 01 0a 04 00 04 00 a3 00",
+			// Empty SearchResultReference ([APPLICATION 19] length 0)
+			"EmptySearchResultReference": "30 05 02 01 01 73 00",
+			// AddRequest with Attribute having empty vals SET
+			"EmptyAttributeValues": "30 13 02 01 01 68 0e 04 04 636e3d61 30 06 30 04 04 00 31 00",
 		}
 		for name, hexWire := range cases {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				var msg ldap.Message
 				if err := ber.Unmarshal(mustHex(t, hexWire), &msg, ldap.EncodingOptions); err == nil {
-					t.Errorf("Unmarshal() = nil, want constraint error")
+					t.Error("Unmarshal() = nil, want constraint error")
 				}
 			})
 		}
@@ -529,110 +540,133 @@ func TestMessage_Constraints(t *testing.T) {
 func TestMessage_Extensibility(t *testing.T) {
 	t.Parallel()
 
-	t.Run("UnknownProtocolOp", func(t *testing.T) {
-		t.Parallel()
-		// [APPLICATION 30] (0x5e) unknown op followed by a Control.
-		wire := mustHex(t, "30 10 02 01 05 5e 02 01 02 a0 07 30 05 04 03 312e32")
-		var msg ldap.Message
-		if err := ber.Unmarshal(wire, &msg, ldap.EncodingOptions); err != nil {
-			t.Fatalf("Unmarshal() error = %v", err)
-		}
-		if msg.ID != 5 {
-			t.Errorf("ID = %d, want 5", msg.ID)
-		}
-		if msg.Op != nil {
-			t.Errorf("Op = %#v, want nil", msg.Op)
-		}
-		if len(msg.Controls) != 1 || msg.Controls[0].Type != "1.2" {
-			t.Errorf("Controls = %+v, want [{Type:1.2}]", msg.Controls)
-		}
-	})
+	tests := map[string]struct {
+		wire string
+		want ldap.Message
+	}{
+		"UnknownProtocolOp": {
+			// [APPLICATION 30] (0x5e) unknown op followed by a Control.
+			wire: "30 10 02 01 05 5e 02 01 02 a0 07 30 05 04 03 312e32",
+			want: ldap.Message{
+				ID:       5,
+				Controls: []ldap.Control{{Type: "1.2"}},
+			},
+		},
+		"UnknownAuthenticationChoice": {
+			// AuthenticationChoice with unknown [4] tag (0x84).
+			wire: "30 0e 02 01 01 60 09 02 01 03 04 00 84 02 abcd",
+			want: ldap.Message{
+				ID: 1,
+				Op: &ldap.BindRequest{Version: 3},
+			},
+		},
+		"UnknownResultCode": {
+			// BindResponse with unknown resultCode 99 (0x63).
+			wire: "30 0c 02 01 01 61 07 0a 01 63 04 00 04 00",
+			want: ldap.Message{
+				ID: 1,
+				Op: &ldap.BindResponse{Code: ldap.ResultCode(99)},
+			},
+		},
+		"UnknownTrailingSequenceFields": {
+			// Trailing unknown extension field [9] on BindRequest and [1] on LDAPMessage.
+			wire: "30 12 02 01 01 60 0a 02 01 03 04 00 80 00 89 01 ff 81 01 aa",
+			want: ldap.Message{
+				ID: 1,
+				Op: &ldap.BindRequest{Version: 3, Authentication: ldap.SimpleAuth{}},
+			},
+		},
+	}
 
-	t.Run("UnknownAuthenticationChoice", func(t *testing.T) {
-		t.Parallel()
-		// AuthenticationChoice with unknown [4] tag (0x84).
-		wire := mustHex(t, "30 0e 02 01 01 60 09 02 01 03 04 00 84 02 abcd")
-		var msg ldap.Message
-		if err := ber.Unmarshal(wire, &msg, ldap.EncodingOptions); err != nil {
-			t.Fatalf("Unmarshal() error = %v", err)
-		}
-		req, ok := msg.Op.(*ldap.BindRequest)
-		if !ok {
-			t.Fatalf("Op = %T, want *ldap.BindRequest", msg.Op)
-		}
-		if req.Version != 3 || req.Authentication != nil {
-			t.Errorf("BindRequest = %+v, want Version=3, Authentication=nil", req)
-		}
-	})
-
-	t.Run("UnknownResultCode", func(t *testing.T) {
-		t.Parallel()
-		// BindResponse with unknown resultCode 99 (0x63).
-		wire := mustHex(t, "30 0c 02 01 01 61 07 0a 01 63 04 00 04 00")
-		var msg ldap.Message
-		if err := ber.Unmarshal(wire, &msg, ldap.EncodingOptions); err != nil {
-			t.Fatalf("Unmarshal() error = %v", err)
-		}
-		resp, ok := msg.Op.(*ldap.BindResponse)
-		if !ok {
-			t.Fatalf("Op = %T, want *ldap.BindResponse", msg.Op)
-		}
-		if resp.Code != ldap.ResultCode(99) {
-			t.Errorf("Code = %d, want 99", resp.Code)
-		}
-	})
-
-	t.Run("UnknownTrailingSequenceFields", func(t *testing.T) {
-		t.Parallel()
-		// Trailing unknown extension field [9] on BindRequest and [1] on LDAPMessage.
-		wire := mustHex(t, "30 12 02 01 01 60 0a 02 01 03 04 00 80 00 89 01 ff 81 01 aa")
-		var msg ldap.Message
-		if err := ber.Unmarshal(wire, &msg, ldap.EncodingOptions); err != nil {
-			t.Fatalf("Unmarshal() error = %v", err)
-		}
-		req, ok := msg.Op.(*ldap.BindRequest)
-		if !ok || req.Version != 3 {
-			t.Errorf("msg = %+v, want BindRequest v3", msg)
-		}
-	})
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var got ldap.Message
+			if err := ber.Unmarshal(mustHex(t, tc.wire), &got, ldap.EncodingOptions); err != nil {
+				t.Fatalf("Unmarshal() error = %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("Unmarshal() = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
 }
 
-func TestResultCodeAndError(t *testing.T) {
+func TestEnumString(t *testing.T) {
 	t.Parallel()
 
-	if got := ldap.ResultNoSuchObject.String(); got != "noSuchObject" {
-		t.Errorf("ResultNoSuchObject.String() = %q, want %q", got, "noSuchObject")
+	tests := map[string]struct {
+		v    fmt.Stringer
+		want string
+	}{
+		"ResultSuccess":       {ldap.ResultSuccess, "success"},
+		"ResultNoSuchObject":  {ldap.ResultNoSuchObject, "noSuchObject"},
+		"ResultCodeGap":       {ldap.ResultCode(9), "ResultCode(9)"},
+		"ResultCodeUnknown":   {ldap.ResultCode(99), "ResultCode(99)"},
+		"ResultCodeNegative":  {ldap.ResultCode(-1), "ResultCode(-1)"},
+		"ScopeBaseObject":     {ldap.ScopeBaseObject, "baseObject"},
+		"ScopeSingleLevel":    {ldap.ScopeSingleLevel, "singleLevel"},
+		"ScopeWholeSubtree":   {ldap.ScopeWholeSubtree, "wholeSubtree"},
+		"ScopeUnknown":        {ldap.SearchScope(9), "SearchScope(9)"},
+		"DerefNever":          {ldap.DerefNever, "neverDerefAliases"},
+		"DerefInSearching":    {ldap.DerefInSearching, "derefInSearching"},
+		"DerefFindingBaseObj": {ldap.DerefFindingBaseObj, "derefFindingBaseObj"},
+		"DerefAlways":         {ldap.DerefAlways, "derefAlways"},
+		"DerefUnknown":        {ldap.DerefAliases(9), "DerefAliases(9)"},
+		"ModifyAdd":           {ldap.ModifyAdd, "add"},
+		"ModifyDelete":        {ldap.ModifyDelete, "delete"},
+		"ModifyReplace":       {ldap.ModifyReplace, "replace"},
+		"ModifyUnknown":       {ldap.ModifyOperation(9), "ModifyOperation(9)"},
 	}
-	if got := ldap.ResultCode(9).String(); got != "ResultCode(9)" {
-		t.Errorf("ResultCode(9).String() = %q, want %q", got, "ResultCode(9)")
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if got := tc.v.String(); got != tc.want {
+				t.Errorf("String() = %q, want %q", got, tc.want)
+			}
+		})
 	}
-	if got := ldap.ResultCode(99).String(); got != "ResultCode(99)" {
-		t.Errorf("ResultCode(99).String() = %q, want %q", got, "ResultCode(99)")
-	}
-	if got := ldap.ResultCode(-1).String(); got != "ResultCode(-1)" {
-		t.Errorf("ResultCode(-1).String() = %q, want %q", got, "ResultCode(-1)")
-	}
+}
 
-	errWithMsg := &ldap.Error{
-		Code:              ldap.ResultInvalidCredentials,
-		DiagnosticMessage: "wrong password",
-	}
-	if got, want := errWithMsg.Error(), "ldap: invalidCredentials (49): wrong password"; got != want {
-		t.Errorf("Error() = %q, want %q", got, want)
-	}
+func TestError_Error(t *testing.T) {
+	t.Parallel()
 
-	errNoMsg := &ldap.Error{Code: ldap.ResultProtocolError}
-	if got, want := errNoMsg.Error(), "ldap: protocolError (2)"; got != want {
-		t.Errorf("Error() = %q, want %q", got, want)
+	tests := map[string]struct {
+		err  *ldap.Error
+		want string
+	}{
+		"WithDiagnostic": {
+			err:  &ldap.Error{Code: ldap.ResultInvalidCredentials, DiagnosticMessage: "wrong password"},
+			want: "ldap: invalidCredentials (49): wrong password",
+		},
+		"WithoutDiagnostic": {
+			err:  &ldap.Error{Code: ldap.ResultProtocolError},
+			want: "ldap: protocolError (2)",
+		},
+		"UnknownCode": {
+			err:  &ldap.Error{Code: ldap.ResultCode(99)},
+			want: "ldap: ResultCode(99) (99)",
+		},
 	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if got := tc.err.Error(); got != tc.want {
+				t.Errorf("Error() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
 
-	// Standalone Result round-trip and extensibility.
-	r := ldap.Result{
+func TestResult_WireRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	want := ldap.Result{
 		Code:              ldap.ResultNoSuchObject,
 		MatchedDN:         "dc=example",
 		DiagnosticMessage: "missing",
 	}
-	b, err := ber.Marshal(r, ldap.EncodingOptions)
+	b, err := ber.Marshal(want, ldap.EncodingOptions)
 	if err != nil {
 		t.Fatalf("Marshal(Result) error = %v", err)
 	}
@@ -640,8 +674,8 @@ func TestResultCodeAndError(t *testing.T) {
 	if err := ber.Unmarshal(b, &got, ldap.EncodingOptions); err != nil {
 		t.Fatalf("Unmarshal(Result) error = %v", err)
 	}
-	if !reflect.DeepEqual(got, r) {
-		t.Errorf("Unmarshal(Result) = %#v, want %#v", got, r)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Unmarshal(Result) = %#v, want %#v", got, want)
 	}
 }
 

@@ -5,17 +5,18 @@ package filter
 import "codello.dev/asn1"
 
 // Filter is an LDAP search filter (RFC 4511, section 4.5.1.7).
+// All concrete implementations are pointer types.
 // Unknown filter types decode as nil.
 type Filter interface {
 	isFilter(_ asn1.ChoiceOf[filterAlts])
 }
 
-// And matches when all contained filters match. It must contain at least one
-// element.
+// And matches when all contained filters match. It must be non-empty when
+// encoded.
 type And []Filter
 
-// Or matches when at least one contained filter matches. It must contain at
-// least one element.
+// Or matches when at least one contained filter matches. It must be non-empty
+// when encoded.
 type Or []Filter
 
 // Not negates the result of Filter.
@@ -30,8 +31,8 @@ type Equal struct {
 }
 
 // Substrings matches an attribute against an ordered sequence of substring
-// assertions (RFC 4511, section 4.5.1.7.2). At least one of Initial, Any, or
-// Final must be non-empty.
+// assertions (RFC 4511, section 4.5.1.7.2). Nil Initial or Final values are
+// omitted. At least one of Initial, Any, or Final must be present when encoded.
 type Substrings struct {
 	Attribute string
 	Initial   []byte

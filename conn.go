@@ -65,7 +65,8 @@ func (c *Conn) reset(conn net.Conn) {
 	c.dec.Reset(conn, EncodingOptions)
 }
 
-// ReadMessage reads and decodes the next LDAP [Message] from c.
+// ReadMessage reads and decodes the next LDAP [Message] from c. It never reads
+// past a message boundary.
 //
 // It returns [io.EOF] if the connection closes cleanly at a message boundary,
 // [io.ErrUnexpectedEOF] if the connection closes in the middle of a message,
@@ -106,7 +107,8 @@ func (c *Conn) WriteMessage(msg Message) error {
 // fn, for example to negotiate TLS or a SASL security layer.
 //
 // On success, [Conn.MaxMessageSize] is preserved and [Conn.Close] closes the
-// new connection.
+// new connection. On error, c continues to wrap the previous connection.
+// Upgrade panics if fn is nil.
 func (c *Conn) Upgrade(fn func(net.Conn) (net.Conn, error)) error {
 	if fn == nil {
 		panic("ldap: nil upgrade function")

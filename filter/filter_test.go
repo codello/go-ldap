@@ -57,6 +57,14 @@ func TestFilter_WireRoundTrip(t *testing.T) {
 			},
 			wire: "a4 12 04 02 636e 30 0c 80 01 61 81 01 62 81 01 63 82 01 64",
 		},
+		"SubstringsEmptyInitialAndFinal": {
+			filter: &ldapfilter.Substrings{
+				Attribute: "cn",
+				Initial:   []byte{},
+				Final:     []byte{},
+			},
+			wire: "a4 0a 04 02 636e 30 04 80 00 82 00",
+		},
 		"ExtensibleMatchMinimal": {
 			filter: &ldapfilter.ExtensibleMatch{Value: []byte("x")},
 			wire:   "a9 03 83 01 78",
@@ -101,6 +109,24 @@ func TestFilter_WireRoundTrip(t *testing.T) {
 			}
 			if !reflect.DeepEqual(decoded, tc.filter) {
 				t.Errorf("Unmarshal() = %#v, want %#v", decoded, tc.filter)
+			}
+		})
+	}
+}
+
+func TestFilter_EncodeRejected(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]ldapfilter.Filter{
+		"EmptyAnd":        &ldapfilter.And{},
+		"EmptyOr":         &ldapfilter.Or{},
+		"EmptySubstrings": &ldapfilter.Substrings{Attribute: "cn"},
+	}
+	for name, f := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := ber.Marshal(&f, ldap.EncodingOptions); err == nil {
+				t.Error("Marshal() = nil, want constraint error")
 			}
 		})
 	}

@@ -118,7 +118,7 @@ type Error struct {
 	Result
 }
 
-// Error implements the error interface.
+// Error implements the [error] interface.
 func (e *Error) Error() string {
 	if e.DiagnosticMessage != "" {
 		return fmt.Sprintf("ldap: %s (%d): %s", e.Code, e.Code, e.DiagnosticMessage)

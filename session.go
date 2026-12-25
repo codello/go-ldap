@@ -307,8 +307,8 @@ func (s *Session) InFlight() int {
 
 // Abandon cancels the context of the asynchronous in-flight request with
 // messageID and prevents it from writing further responses. Synchronous
-// requests (Bind, Unbind, Abandon, StartTLS) cannot be abandoned (RFC 4511,
-// section 4.11). If no matching request is in progress, Abandon does nothing.
+// requests cannot be abandoned. If no matching request is in progress, Abandon
+// does nothing.
 func (s *Session) Abandon(messageID MessageID) {
 	s.mu.Lock()
 	req := s.inflight[messageID]
@@ -341,10 +341,10 @@ func (s *Session) AbandonAll() {
 	}
 }
 
-// Wait blocks until all asynchronous requests currently in progress have
-// completed, ctx is done, or the session closes. Callers must not invoke Wait
-// from an asynchronous request handler on the same session, as that request
-// cannot complete while Wait blocks.
+// Wait blocks until all in-flight asynchronous requests complete, ctx is done,
+// or the session closes (returning nil, ctx's error, or [ErrSessionClosed]).
+// Callers must not invoke Wait from an asynchronous request handler on the
+// same session, or it will deadlock.
 func (s *Session) Wait(ctx context.Context) error {
 	s.mu.Lock()
 	if len(s.inflight) == 0 {
@@ -371,17 +371,15 @@ func (s *Session) Wait(ctx context.Context) error {
 	}
 }
 
-// Upgrade replaces the underlying network connection with the connection
-// returned by fn, for example to negotiate StartTLS or a SASL security layer.
-// Upgrade is only permitted while a synchronous request is running; otherwise
-// it returns [ErrNotSynchronous].
+// Upgrade replaces the underlying [net.Conn] with the connection returned by
+// fn, for example to negotiate StartTLS or a SASL security layer. It must be
+// called during a synchronous request, or it returns [ErrNotSynchronous].
+// Upgrade does not wait for in-flight asynchronous requests; callers should
+// call [Session.Wait] first if required.
 //
-// The callback fn must complete any protocol handshake (such as
-// [tls.Conn.HandshakeContext]) before returning so that [Session.TLSConnectionState]
-// is immediately available and handshake errors are reported by Upgrade.
-// If fn returns an error or a nil connection, Upgrade closes the session.
-//
-// Upgrade panics if fn is nil.
+// If fn establishes TLS, it must complete the handshake before returning so
+// that [Session.TLSConnectionState] reflects it. If fn returns an error or a
+// nil connection, Upgrade closes the session. Upgrade panics if fn is nil.
 func (s *Session) Upgrade(fn func(net.Conn) (net.Conn, error)) error {
 	if fn == nil {
 		panic("ldap: nil upgrade function")
@@ -552,10 +550,9 @@ func (s *Session) writeMessageLocked(msg Message, wt time.Duration) error {
 	return s.conn.WriteMessage(msg)
 }
 
-// Disconnect sends a Notice of Disconnection unsolicited notification
-// (RFC 4511, section 4.4.1) with code and optional diagnostic message, then
-// closes the session. Calling Disconnect on an already closed session has no
-// effect.
+// Disconnect sends a Notice of Disconnection (RFC 4511, section 4.4.1) with
+// code and diagnostic message, then closes the session. Calling Disconnect on a
+// closed session has no effect and returns nil.
 func (s *Session) Disconnect(code ResultCode, message string) error {
 	wt := s.server.sessionLimits(s).WriteTimeout
 
@@ -596,7 +593,7 @@ func (s *Session) Disconnect(code ResultCode, message string) error {
 }
 
 // Close closes the underlying connection and cancels the session context.
-// Calling Close more than once has no effect.
+// Calling Close more than once has no effect and returns nil.
 func (s *Session) Close() error {
 	s.mu.Lock()
 	if s.state == sessionClosed {
