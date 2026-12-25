@@ -65,9 +65,13 @@ func TestFilter_WireRoundTrip(t *testing.T) {
 			},
 			wire: "a4 0a 04 02 636e 30 04 80 00 82 00",
 		},
-		"ExtensibleMatchMinimal": {
-			filter: &ldapfilter.ExtensibleMatch{Value: []byte("x")},
-			wire:   "a9 03 83 01 78",
+		"ExtensibleMatchAttributeOnly": {
+			filter: &ldapfilter.ExtensibleMatch{Attribute: "cn", Value: []byte("x")},
+			wire:   "a9 07 82 02 636e 83 01 78",
+		},
+		"ExtensibleMatchRuleOnly": {
+			filter: &ldapfilter.ExtensibleMatch{MatchingRule: "2.5.13.5", Value: []byte("x")},
+			wire:   "a9 0d 81 08 322e352e31332e35 83 01 78",
 		},
 		"ExtensibleMatchFull": {
 			filter: &ldapfilter.ExtensibleMatch{
@@ -84,7 +88,7 @@ func TestFilter_WireRoundTrip(t *testing.T) {
 					&ldapfilter.Present{Attribute: "a"},
 					&ldapfilter.Present{Attribute: "b"},
 				},
-				&ldapfilter.Not{Filter: &ldapfilter.Present{Attribute: "c"}},
+				&ldapfilter.Not{&ldapfilter.Present{Attribute: "c"}},
 			},
 			wire: "a0 0d a1 06 87 01 61 87 01 62 a2 03 87 01 63",
 		},
@@ -118,9 +122,10 @@ func TestFilter_EncodeRejected(t *testing.T) {
 	t.Parallel()
 
 	cases := map[string]ldapfilter.Filter{
-		"EmptyAnd":        &ldapfilter.And{},
-		"EmptyOr":         &ldapfilter.Or{},
-		"EmptySubstrings": &ldapfilter.Substrings{Attribute: "cn"},
+		"EmptyAnd":                  &ldapfilter.And{},
+		"EmptyOr":                   &ldapfilter.Or{},
+		"EmptySubstrings":           &ldapfilter.Substrings{Attribute: "cn"},
+		"ExtensibleMatchNoRuleAttr": &ldapfilter.ExtensibleMatch{Value: []byte("x")},
 	}
 	for name, f := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -132,14 +137,15 @@ func TestFilter_EncodeRejected(t *testing.T) {
 	}
 }
 
-func TestSubstrings_InvalidOrder(t *testing.T) {
+func TestFilter_InvalidDecode(t *testing.T) {
 	t.Parallel()
 
 	cases := map[string]string{
-		"InitialNotFirst":  "a4 0c 04 02 636e 30 06 81 01 61 80 01 62",
-		"DuplicateInitial": "a4 0c 04 02 636e 30 06 80 01 61 80 01 62",
-		"AnyAfterFinal":    "a4 0c 04 02 636e 30 06 82 01 61 81 01 62",
-		"DuplicateFinal":   "a4 0c 04 02 636e 30 06 82 01 61 82 01 62",
+		"InitialNotFirst":           "a4 0c 04 02 636e 30 06 81 01 61 80 01 62",
+		"DuplicateInitial":          "a4 0c 04 02 636e 30 06 80 01 61 80 01 62",
+		"AnyAfterFinal":             "a4 0c 04 02 636e 30 06 82 01 61 81 01 62",
+		"DuplicateFinal":            "a4 0c 04 02 636e 30 06 82 01 61 82 01 62",
+		"ExtensibleMatchNoRuleAttr": "a9 03 83 01 78",
 	}
 	for name, hexWire := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -273,3 +273,11 @@ func (ExtensibleMatch) ASN1Schema() *asn1.Schema {
 		Extensible: true,
 	}
 }
+
+// ASN1Validate implements [asn1.Validator].
+func (f ExtensibleMatch) ASN1Validate() error {
+	if f.MatchingRule == "" && f.Attribute == "" {
+		return errors.New("ldap/filter: extensibleMatch requires matchingRule or attribute")
+	}
+	return nil
+}

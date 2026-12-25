@@ -93,7 +93,7 @@ func TestSession_AuthzID(t *testing.T) {
 			case *ldap.DelRequest:
 				_ = w.SendResponse(&ldap.DelResponse{
 					Code:              ldap.ResultSuccess,
-					DiagnosticMessage: string(sess.AuthzID()),
+					DiagnosticMessage: sess.AuthzID().String(),
 				})
 			}
 		}),

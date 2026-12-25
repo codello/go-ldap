@@ -1,6 +1,8 @@
 package ldap
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 )
@@ -13,36 +15,120 @@ const (
 )
 
 // AuthzID is an LDAP authorization identity as defined by RFC 4513,
-// section 5.2.1.8, or empty for an anonymous identity (RFC 4532, section 2.2).
-type AuthzID string
+// section 5.2.1.8. The zero value represents the anonymous identity
+// (RFC 4532, section 2.2).
+//
+// AuthzID is a comparable value type.
+type AuthzID struct {
+	// "prefix:value" format, with the prefix normalized to lowercase ASCII
+	raw string
+}
 
-// DNAuthzID returns an [AuthzID] for dn.
+// DNAuthzID returns an [AuthzID] for dn. An empty dn returns the anonymous
+// identity.
 func DNAuthzID(dn DN) AuthzID {
-	return AuthzID(AuthzPrefixDN + ":" + string(dn))
+	if dn == "" {
+		return AuthzID{}
+	}
+	return AuthzID{raw: AuthzPrefixDN + ":" + string(dn)}
 }
 
 // UserAuthzID returns an [AuthzID] for username.
 func UserAuthzID(username string) AuthzID {
-	return AuthzID(AuthzPrefixUser + ":" + username)
+	return AuthzID{raw: AuthzPrefixUser + ":" + username}
 }
 
-// IsAnonymous reports whether a is the empty anonymous identity.
-func (a AuthzID) IsAnonymous() bool {
-	return a == ""
-}
-
-// IsValid reports whether a is empty (anonymous) or has a valid RFC 4520
-// section 3.12 prefix and UTF-8 value.
-func (a AuthzID) IsValid() bool {
-	if a == "" {
-		return true
+// ParseAuthzID parses an authorization identity in wire string form. The prefix
+// is validated against RFC 4520, section 3.12. The value must be valid UTF-8.
+//
+// An empty string or "dn:" returns the anonymous identity.
+func ParseAuthzID(s string) (AuthzID, error) {
+	if s == "" {
+		return AuthzID{}, nil
 	}
-	p, val, ok := strings.Cut(string(a), ":")
-	if !ok || p == "" || !utf8.ValidString(val) {
+	p, val, ok := strings.Cut(s, ":")
+	if !ok {
+		return AuthzID{}, errors.New("ldap: invalid authzId: missing prefix")
+	}
+	if !isKeystring(p) {
+		return AuthzID{}, fmt.Errorf("ldap: invalid authzId prefix %q", p)
+	}
+	if !utf8.ValidString(val) {
+		return AuthzID{}, errors.New("ldap: invalid authzId: value is not valid UTF-8")
+	}
+	// TODO: Validate DN syntax for AuthzPrefixDN once DN.IsValid is implemented.
+	prefix := strings.ToLower(p)
+	if prefix == AuthzPrefixDN && val == "" {
+		return AuthzID{}, nil
+	}
+	if prefix == p {
+		return AuthzID{raw: s}, nil
+	}
+	return AuthzID{raw: prefix + ":" + val}, nil
+}
+
+// String returns the wire string form of a, or "" for the anonymous identity.
+func (a AuthzID) String() string {
+	return a.raw
+}
+
+// IsAnonymous reports whether a is the anonymous identity.
+func (a AuthzID) IsAnonymous() bool {
+	return a.raw == ""
+}
+
+// Split returns the lowercase prefix (without the colon) and value of a.
+// Both results are empty for the anonymous identity.
+func (a AuthzID) Split() (prefix, value string) {
+	prefix, value, _ = strings.Cut(a.raw, ":")
+	return prefix, value
+}
+
+// DN returns the Distinguished Name in a if a has the [AuthzPrefixDN] prefix.
+func (a AuthzID) DN() (DN, bool) {
+	if val, ok := strings.CutPrefix(a.raw, AuthzPrefixDN+":"); ok {
+		return DN(val), true
+	}
+	return "", false
+}
+
+// Username returns the user identifier in a if a has the [AuthzPrefixUser]
+// prefix.
+func (a AuthzID) Username() (string, bool) {
+	if val, ok := strings.CutPrefix(a.raw, AuthzPrefixUser+":"); ok {
+		return val, true
+	}
+	return "", false
+}
+
+// AppendText implements [encoding.TextAppender].
+func (a AuthzID) AppendText(b []byte) ([]byte, error) {
+	return append(b, a.raw...), nil
+}
+
+// MarshalText implements [encoding.TextMarshaler].
+func (a AuthzID) MarshalText() ([]byte, error) {
+	return []byte(a.raw), nil
+}
+
+// UnmarshalText implements [encoding.TextUnmarshaler].
+func (a *AuthzID) UnmarshalText(text []byte) error {
+	id, err := ParseAuthzID(string(text))
+	if err != nil {
+		return err
+	}
+	*a = id
+	return nil
+}
+
+// isKeystring reports whether s matches the keystring production of RFC 4512,
+// section 1.4: an ASCII letter followed by ASCII letters, digits, or hyphens.
+func isKeystring(s string) bool {
+	if s == "" {
 		return false
 	}
-	for i := range len(p) {
-		c := p[i]
+	for i := range len(s) {
+		c := s[i]
 		letter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 		if i == 0 && !letter {
 			return false
@@ -51,35 +137,5 @@ func (a AuthzID) IsValid() bool {
 			return false
 		}
 	}
-	// TODO: Validate DN syntax for AuthzPrefixDN once DN.IsValid is implemented.
 	return true
-}
-
-// Split separates a at its first colon into the prefix (without the colon,
-// normalized to lowercase) and the remaining value. If a contains no colon,
-// both results are empty.
-func (a AuthzID) Split() (prefix, value string) {
-	p, val, ok := strings.Cut(string(a), ":")
-	if !ok {
-		return "", ""
-	}
-	return strings.ToLower(p), val
-}
-
-// DN returns the Distinguished Name in a if a has the [AuthzPrefixDN] prefix
-// (matched case-insensitively).
-func (a AuthzID) DN() (DN, bool) {
-	if prefix, val := a.Split(); prefix == AuthzPrefixDN {
-		return DN(val), true
-	}
-	return "", false
-}
-
-// Username returns the user identifier in a if a has the [AuthzPrefixUser]
-// prefix (matched case-insensitively).
-func (a AuthzID) Username() (string, bool) {
-	if prefix, val := a.Split(); prefix == AuthzPrefixUser {
-		return val, true
-	}
-	return "", false
 }

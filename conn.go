@@ -32,8 +32,7 @@ func (e *DecodeError) Unwrap() error {
 }
 
 // Conn reads and writes LDAP [Message] values over a [net.Conn].
-// It enforces the BER profile of RFC 4511, section 5.1, and does not
-// interpret LDAP protocol semantics or track message IDs.
+// It enforces the BER profile of RFC 4511, section 5.1 (see [EncodingOptions]).
 //
 // One goroutine may call [Conn.ReadMessage] while another calls
 // [Conn.WriteMessage]. Concurrent calls to ReadMessage, concurrent calls to
@@ -41,8 +40,8 @@ func (e *DecodeError) Unwrap() error {
 // are not safe.
 type Conn struct {
 	// MaxMessageSize is the maximum contents length of an incoming message in
-	// bytes, excluding its outer TLV header. Values less than or equal to zero
-	// disable the limit.
+	// bytes, excluding its outer TLV header. A zero or negative value disables
+	// the limit.
 	//
 	// Callers may change MaxMessageSize between calls to [Conn.ReadMessage].
 	MaxMessageSize int
@@ -65,14 +64,42 @@ func (c *Conn) reset(conn net.Conn) {
 	c.dec.Reset(conn, EncodingOptions)
 }
 
-// ReadMessage reads and decodes the next LDAP [Message] from c. It never reads
-// past a message boundary.
+// Upgrade replaces the underlying [net.Conn] with the connection returned by
+// fn, for example to negotiate TLS or a SASL security layer.
 //
-// It returns [io.EOF] if the connection closes cleanly at a message boundary,
-// [io.ErrUnexpectedEOF] if the connection closes in the middle of a message,
-// [ErrMessageTooLarge] if the message exceeds [Conn.MaxMessageSize], or a
-// [*DecodeError] if the message is malformed. Other errors come from the
-// underlying connection.
+// After a successful upgrade, [Conn.Close] closes the new connection. On error,
+// c continues to wrap the previous connection. Upgrade panics if fn is nil.
+func (c *Conn) Upgrade(fn func(net.Conn) (net.Conn, error)) error {
+	if fn == nil {
+		panic("ldap: nil upgrade function")
+	}
+	upgraded, err := fn(c.conn)
+	if err != nil {
+		return err
+	}
+	if upgraded == nil {
+		return errors.New("ldap: upgrade returned nil connection")
+	}
+	c.reset(upgraded)
+	return nil
+}
+
+// NetConn returns the underlying network connection.
+func (c *Conn) NetConn() net.Conn {
+	return c.conn
+}
+
+// ReadMessage reads and decodes the next LDAP [Message] from c. It reads
+// exactly the bytes of one valid [Message] and no additional bytes.
+//
+// ReadMessage can return the following errors:
+//
+//   - [io.EOF] if the connection closes cleanly at the message boundary.
+//   - [io.ErrUnexpectedEOF] if the connection closes in the middle of a
+//     message.
+//   - [ErrMessageTooLarge] if the message size exceeds [Conn.MaxMessageSize].
+//   - [*DecodeError] if the message is malformed.
+//   - Other errors come from the underlying connection.
 //
 // After [ErrMessageTooLarge] or a [*DecodeError], the read stream of c cannot
 // be resumed.
@@ -101,32 +128,6 @@ func (c *Conn) ReadMessage() (Message, error) {
 // starts, no bytes are written to the underlying connection.
 func (c *Conn) WriteMessage(msg Message) error {
 	return ber.MarshalWrite(c.conn, msg, EncodingOptions)
-}
-
-// Upgrade replaces the underlying [net.Conn] with the connection returned by
-// fn, for example to negotiate TLS or a SASL security layer.
-//
-// On success, [Conn.MaxMessageSize] is preserved and [Conn.Close] closes the
-// new connection. On error, c continues to wrap the previous connection.
-// Upgrade panics if fn is nil.
-func (c *Conn) Upgrade(fn func(net.Conn) (net.Conn, error)) error {
-	if fn == nil {
-		panic("ldap: nil upgrade function")
-	}
-	upgraded, err := fn(c.conn)
-	if err != nil {
-		return err
-	}
-	if upgraded == nil {
-		return errors.New("ldap: upgrade returned nil connection")
-	}
-	c.reset(upgraded)
-	return nil
-}
-
-// NetConn returns the underlying network connection.
-func (c *Conn) NetConn() net.Conn {
-	return c.conn
 }
 
 // Close closes the underlying network connection.
