@@ -34,10 +34,11 @@ func mustSelfSignedCert(t *testing.T) tls.Certificate {
 	if err != nil {
 		t.Fatalf("ecdsa.GenerateKey() error = %v", err)
 	}
+	// Fixed validity window covers both wall-clock time and testing/synctest's epoch (2000-01-01).
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
+		NotBefore:    time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:     time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
@@ -107,18 +108,23 @@ type pipeAddr string
 func (a pipeAddr) Network() string { return "pipe" }
 func (a pipeAddr) String() string  { return string(a) }
 
-func startServer(t *testing.T, srv *ldap.Server) *pipeListener {
+func serveBackground(t *testing.T, srv *ldap.Server, serve func()) {
 	t.Helper()
-	ln := newPipeListener()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = srv.Serve(ln)
+		serve()
 	}()
 	t.Cleanup(func() {
 		_ = srv.Close()
 		<-done
 	})
+}
+
+func startServer(t *testing.T, srv *ldap.Server) *pipeListener {
+	t.Helper()
+	ln := newPipeListener()
+	serveBackground(t, srv, func() { _ = srv.Serve(ln) })
 	return ln
 }
 
@@ -131,6 +137,28 @@ func dialServer(t *testing.T, ln *pipeListener) *ldap.Conn {
 	c := ldap.NewConn(nc)
 	t.Cleanup(func() { _ = c.Close() })
 	return c
+}
+
+func mustWrite(t *testing.T, c *ldap.Conn, msg ldap.Message) {
+	t.Helper()
+	if err := c.WriteMessage(msg); err != nil {
+		t.Fatalf("WriteMessage(id=%d, %T) error = %v", msg.ID, msg.Op, err)
+	}
+}
+
+func mustRead(t *testing.T, c *ldap.Conn) ldap.Message {
+	t.Helper()
+	msg, err := c.ReadMessage()
+	if err != nil {
+		t.Fatalf("ReadMessage() error = %v", err)
+	}
+	return msg
+}
+
+func roundTrip(t *testing.T, c *ldap.Conn, msg ldap.Message) ldap.Message {
+	t.Helper()
+	mustWrite(t, c, msg)
+	return mustRead(t, c)
 }
 
 func assertNoticeOfDisconnection(t *testing.T, msg ldap.Message, wantCode ldap.ResultCode) {
@@ -152,10 +180,7 @@ func assertNoticeOfDisconnection(t *testing.T, msg ldap.Message, wantCode ldap.R
 
 func assertDisconnectNotice(t *testing.T, c *ldap.Conn, wantCode ldap.ResultCode) {
 	t.Helper()
-	notice, err := c.ReadMessage()
-	if err != nil {
-		t.Fatalf("ReadMessage(Notice) error = %v", err)
-	}
+	notice := mustRead(t, c)
 	assertNoticeOfDisconnection(t, notice, wantCode)
 	if _, err := c.ReadMessage(); err != io.EOF {
 		t.Fatalf("ReadMessage after notice error = %v, want io.EOF", err)

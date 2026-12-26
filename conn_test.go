@@ -248,20 +248,57 @@ func TestConn_MaxMessageSize(t *testing.T) {
 func TestConn_ReadErrors(t *testing.T) {
 	t.Parallel()
 
-	decodeCases := map[string]string{
-		// Indefinite length on outer SEQUENCE.
-		"IndefiniteLength": "30 80 02 01 01 42 00 00 00",
-		// Wrong outer tag (OCTET STRING instead of SEQUENCE).
-		"WrongOuterTag": "04 03 66 6f 6f",
-		// SearchRequest whose Substrings filter has "any" before "initial".
-		"InvalidSubstringsOrder": "30 28 02 01 01 " +
-			"63 23 " +
-			"04 00 0a 01 00 0a 01 00 02 01 00 02 01 00 01 01 00 " +
-			"a4 0f 04 02 63 6e 30 09 81 01 61 80 01 62 04 00 " +
-			"30 00",
+	tests := map[string]struct {
+		setup     func(t *testing.T, client net.Conn, server *ldap.Conn)
+		wantErr   error
+		wantDec   bool
+		notDecErr bool
+	}{
+		"IndefiniteLength": {
+			setup: func(t *testing.T, client net.Conn, _ *ldap.Conn) {
+				go func() { _, _ = client.Write(mustHex(t, "30 80 02 01 01 42 00 00 00")) }()
+			},
+			wantDec: true,
+		},
+		"WrongOuterTag": {
+			setup: func(t *testing.T, client net.Conn, _ *ldap.Conn) {
+				go func() { _, _ = client.Write(mustHex(t, "04 03 66 6f 6f")) }()
+			},
+			wantDec: true,
+		},
+		"InvalidSubstringsOrder": {
+			setup: func(t *testing.T, client net.Conn, _ *ldap.Conn) {
+				wire := "30 28 02 01 01 " +
+					"63 23 " +
+					"04 00 0a 01 00 0a 01 00 02 01 00 02 01 00 01 01 00 " +
+					"a4 0f 04 02 63 6e 30 09 81 01 61 80 01 62 04 00 " +
+					"30 00"
+				go func() { _, _ = client.Write(mustHex(t, wire)) }()
+			},
+			wantDec: true,
+		},
+		"TruncatedStream": {
+			setup: func(t *testing.T, client net.Conn, _ *ldap.Conn) {
+				go func() {
+					_, _ = client.Write(mustHex(t, "30 0c 02 01 01"))
+					_ = client.Close()
+				}()
+			},
+			wantErr: io.ErrUnexpectedEOF,
+		},
+		"ReadDeadlineIsTransportError": {
+			setup: func(t *testing.T, _ net.Conn, server *ldap.Conn) {
+				if err := server.NetConn().SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+					t.Fatalf("SetReadDeadline() error = %v", err)
+				}
+			},
+			wantErr:   os.ErrDeadlineExceeded,
+			notDecErr: true,
+		},
 	}
-	for name, hexWire := range decodeCases {
-		t.Run("DecodeError/"+name, func(t *testing.T) {
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			cNet, sNet := net.Pipe()
@@ -270,59 +307,29 @@ func TestConn_ReadErrors(t *testing.T) {
 			defer s.Close()
 			s.MaxMessageSize = 1024
 
-			go func() {
-				_, _ = cNet.Write(mustHex(t, hexWire))
-			}()
+			tc.setup(t, cNet, s)
 
 			_, err := s.ReadMessage()
-			decErr, ok := errors.AsType[*ldap.DecodeError](err)
-			if !ok {
-				t.Fatalf("ReadMessage() error = %T (%v), want *ldap.DecodeError", err, err)
+			if tc.wantDec {
+				decErr, ok := errors.AsType[*ldap.DecodeError](err)
+				if !ok {
+					t.Fatalf("ReadMessage() error = %T (%v), want *ldap.DecodeError", err, err)
+				}
+				if decErr.Unwrap() == nil {
+					t.Fatal("DecodeError.Unwrap() = nil, want underlying cause")
+				}
+				return
 			}
-			if decErr.Unwrap() == nil {
-				t.Fatal("DecodeError.Unwrap() = nil, want underlying cause")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ReadMessage() error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.notDecErr {
+				if _, ok := errors.AsType[*ldap.DecodeError](err); ok {
+					t.Fatalf("transport error must not be wrapped in *ldap.DecodeError: %v", err)
+				}
 			}
 		})
 	}
-
-	t.Run("TruncatedStreamIsUnexpectedEOF", func(t *testing.T) {
-		t.Parallel()
-
-		cNet, sNet := net.Pipe()
-		s := ldap.NewConn(sNet)
-		defer s.Close()
-
-		go func() {
-			_, _ = cNet.Write(mustHex(t, "30 0c 02 01 01"))
-			_ = cNet.Close()
-		}()
-
-		_, err := s.ReadMessage()
-		if err != io.ErrUnexpectedEOF {
-			t.Fatalf("ReadMessage() error = %v, want io.ErrUnexpectedEOF", err)
-		}
-	})
-
-	t.Run("ReadDeadlineIsTransportError", func(t *testing.T) {
-		t.Parallel()
-
-		cNet, sNet := net.Pipe()
-		s := ldap.NewConn(sNet)
-		defer cNet.Close()
-		defer s.Close()
-
-		if err := s.NetConn().SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
-			t.Fatalf("SetReadDeadline() error = %v", err)
-		}
-
-		_, err := s.ReadMessage()
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("ReadMessage() error = %v, want os.ErrDeadlineExceeded", err)
-		}
-		if _, ok := errors.AsType[*ldap.DecodeError](err); ok {
-			t.Fatalf("transport error must not be wrapped in *ldap.DecodeError: %v", err)
-		}
-	})
 }
 
 func TestConn_WriteInvalidWritesNothing(t *testing.T) {
@@ -428,16 +435,11 @@ func TestConn_Upgrade(t *testing.T) {
 			errCh <- client.Close()
 		}()
 
-		gotStartTLS, err := server.ReadMessage()
-		if err != nil {
-			t.Fatalf("server ReadMessage(StartTLS) error = %v", err)
-		}
+		gotStartTLS := mustRead(t, server)
 		if !reflect.DeepEqual(gotStartTLS, startTLSReq) {
 			t.Fatalf("got %#v, want %#v", gotStartTLS, startTLSReq)
 		}
-		if err := server.WriteMessage(startTLSResp); err != nil {
-			t.Fatalf("server WriteMessage(StartTLS) error = %v", err)
-		}
+		mustWrite(t, server, startTLSResp)
 
 		if err := server.Upgrade(func(nc net.Conn) (net.Conn, error) {
 			tc := tls.Server(nc, serverTLS)
@@ -453,10 +455,7 @@ func TestConn_Upgrade(t *testing.T) {
 			t.Fatalf("server.MaxMessageSize = %d, want 4096", server.MaxMessageSize)
 		}
 
-		gotPostTLS, err := server.ReadMessage()
-		if err != nil {
-			t.Fatalf("server ReadMessage(post-TLS) error = %v", err)
-		}
+		gotPostTLS := mustRead(t, server)
 		if !reflect.DeepEqual(gotPostTLS, postTLSReq) {
 			t.Fatalf("got %#v, want %#v", gotPostTLS, postTLSReq)
 		}
@@ -468,43 +467,39 @@ func TestConn_Upgrade(t *testing.T) {
 		}
 	})
 
-	t.Run("ErrorsKeepConn", func(t *testing.T) {
-		t.Parallel()
+	sentinel := errors.New("handshake failed")
+	errCases := map[string]struct {
+		fn      func(net.Conn) (net.Conn, error)
+		wantErr error
+	}{
+		"NilConnReturned": {
+			fn: func(net.Conn) (net.Conn, error) { return nil, nil },
+		},
+		"ErrorReturned": {
+			fn:      func(net.Conn) (net.Conn, error) { return nil, sentinel },
+			wantErr: sentinel,
+		},
+	}
+	for name, tc := range errCases {
+		t.Run("ErrorKeepsConn/"+name, func(t *testing.T) {
+			t.Parallel()
+			cNet, sNet := net.Pipe()
+			c := ldap.NewConn(cNet)
+			defer c.Close()
+			defer sNet.Close()
 
-		sentinel := errors.New("handshake failed")
-		cases := map[string]struct {
-			fn      func(net.Conn) (net.Conn, error)
-			wantErr error
-		}{
-			"NilConnReturned": {
-				fn: func(net.Conn) (net.Conn, error) { return nil, nil },
-			},
-			"ErrorReturned": {
-				fn:      func(net.Conn) (net.Conn, error) { return nil, sentinel },
-				wantErr: sentinel,
-			},
-		}
-		for name, tc := range cases {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				cNet, sNet := net.Pipe()
-				c := ldap.NewConn(cNet)
-				defer c.Close()
-				defer sNet.Close()
-
-				err := c.Upgrade(tc.fn)
-				if err == nil {
-					t.Fatal("Upgrade() = nil, want error")
-				}
-				if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
-					t.Fatalf("Upgrade() error = %v, want %v", err, tc.wantErr)
-				}
-				if c.NetConn() != cNet {
-					t.Fatal("NetConn() changed after failed Upgrade")
-				}
-			})
-		}
-	})
+			err := c.Upgrade(tc.fn)
+			if err == nil {
+				t.Fatal("Upgrade() = nil, want error")
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Upgrade() error = %v, want %v", err, tc.wantErr)
+			}
+			if c.NetConn() != cNet {
+				t.Fatal("NetConn() changed after failed Upgrade")
+			}
+		})
+	}
 
 	t.Run("NilFuncPanics", func(t *testing.T) {
 		t.Parallel()

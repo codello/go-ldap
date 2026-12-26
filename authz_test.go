@@ -1,69 +1,41 @@
 package ldap_test
 
 import (
-	"encoding"
-	"fmt"
 	"testing"
 
 	"codello.dev/ldap"
 )
 
-var (
-	_ fmt.Stringer             = ldap.AuthzID{}
-	_ encoding.TextMarshaler   = ldap.AuthzID{}
-	_ encoding.TextAppender    = ldap.AuthzID{}
-	_ encoding.TextUnmarshaler = (*ldap.AuthzID)(nil)
-)
-
-func TestAuthzID_Constructors(t *testing.T) {
+func TestParseAuthzID(t *testing.T) {
 	t.Parallel()
 
-	tests := map[string]struct {
-		got  ldap.AuthzID
-		want string
-	}{
-		"Zero":      {ldap.AuthzID{}, ""},
-		"DN":        {ldap.DNAuthzID("uid=alice,dc=example,dc=com"), "dn:uid=alice,dc=example,dc=com"},
-		"EmptyDN":   {ldap.DNAuthzID(""), ""},
-		"User":      {ldap.UserAuthzID("alice"), "u:alice"},
-		"EmptyUser": {ldap.UserAuthzID(""), "u:"},
+	custom, err := ldap.ParseAuthzID("x-custom1:val:ue")
+	if err != nil {
+		t.Fatalf("ParseAuthzID(custom) error = %v", err)
 	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			if tc.got.String() != tc.want {
-				t.Errorf("String() = %q, want %q", tc.got.String(), tc.want)
-			}
-		})
-	}
-}
-
-func TestAuthzID_Parse(t *testing.T) {
-	t.Parallel()
 
 	valid := map[string]struct {
 		in   string
-		want string
+		want ldap.AuthzID
 	}{
-		"Anonymous":    {"", ""},
-		"EmptyDN":      {"dn:", ""},
-		"UpperEmptyDN": {"DN:", ""},
-		"DN":           {"dn:cn=alice", "dn:cn=alice"},
-		"UpperDN":      {"DN:cn=bob", "dn:cn=bob"},
-		"User":         {"u:alice", "u:alice"},
-		"UpperUser":    {"U:bob", "u:bob"},
-		"EmptyUser":    {"u:", "u:"},
-		"CustomPrefix": {"X-Custom1:val:ue", "x-custom1:val:ue"},
+		"Anonymous":              {"", ldap.AuthzID{}},
+		"EmptyDN":                {"dn:", ldap.AuthzID{}},
+		"UpperEmptyDN":           {"DN:", ldap.AuthzID{}},
+		"DN":                     {"dn:cn=alice", ldap.DNAuthzID("cn=alice")},
+		"UpperDN":                {"DN:cn=bob", ldap.DNAuthzID("cn=bob")},
+		"User":                   {"u:alice", ldap.UserAuthzID("alice")},
+		"UpperUser":              {"U:bob", ldap.UserAuthzID("bob")},
+		"EmptyUser":              {"u:", ldap.UserAuthzID("")},
+		"CustomPrefixNormalized": {"X-Custom1:val:ue", custom},
 	}
 	for name, tc := range valid {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			got, err := ldap.ParseAuthzID(tc.in)
 			if err != nil {
 				t.Fatalf("ParseAuthzID(%q) unexpected error: %v", tc.in, err)
 			}
-			if got.String() != tc.want {
-				t.Errorf("ParseAuthzID(%q).String() = %q, want %q", tc.in, got.String(), tc.want)
+			if got != tc.want {
+				t.Errorf("ParseAuthzID(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}
@@ -78,7 +50,6 @@ func TestAuthzID_Parse(t *testing.T) {
 	}
 	for name, in := range invalid {
 		t.Run("Invalid/"+name, func(t *testing.T) {
-			t.Parallel()
 			if got, err := ldap.ParseAuthzID(in); err == nil {
 				t.Errorf("ParseAuthzID(%q) = %q, want error", in, got)
 			}
@@ -86,138 +57,79 @@ func TestAuthzID_Parse(t *testing.T) {
 	}
 }
 
-func TestAuthzID_Equality(t *testing.T) {
+func TestAuthzID(t *testing.T) {
 	t.Parallel()
 
-	parsedDN, err := ldap.ParseAuthzID("DN:cn=alice")
+	custom, err := ldap.ParseAuthzID("X-Custom1:val:ue")
 	if err != nil {
-		t.Fatalf("ParseAuthzID(DN) error: %v", err)
-	}
-	if parsedDN != ldap.DNAuthzID("cn=alice") {
-		t.Errorf("%q != %q", parsedDN, ldap.DNAuthzID("cn=alice"))
-	}
-
-	parsedUser, err := ldap.ParseAuthzID("U:alice")
-	if err != nil {
-		t.Fatalf("ParseAuthzID(U) error: %v", err)
-	}
-	if parsedUser != ldap.UserAuthzID("alice") {
-		t.Errorf("%q != %q", parsedUser, ldap.UserAuthzID("alice"))
-	}
-
-	parsedEmptyDN, err := ldap.ParseAuthzID("dn:")
-	if err != nil {
-		t.Fatalf("ParseAuthzID(dn:) error: %v", err)
-	}
-	if parsedEmptyDN != (ldap.AuthzID{}) {
-		t.Errorf("%q != zero AuthzID", parsedEmptyDN)
-	}
-	if ldap.DNAuthzID("") != (ldap.AuthzID{}) {
-		t.Errorf("DNAuthzID(\"\") = %q, want zero AuthzID", ldap.DNAuthzID(""))
-	}
-}
-
-func TestAuthzID_IsAnonymous(t *testing.T) {
-	t.Parallel()
-
-	custom, err := ldap.ParseAuthzID("x-custom:val")
-	if err != nil {
-		t.Fatalf("ParseAuthzID error: %v", err)
-	}
-
-	tests := map[string]struct {
-		id   ldap.AuthzID
-		want bool
-	}{
-		"Zero":      {ldap.AuthzID{}, true},
-		"EmptyDN":   {ldap.DNAuthzID(""), true},
-		"DN":        {ldap.DNAuthzID("cn=alice"), false},
-		"User":      {ldap.UserAuthzID("alice"), false},
-		"EmptyUser": {ldap.UserAuthzID(""), false},
-		"Custom":    {custom, false},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			if got := tc.id.IsAnonymous(); got != tc.want {
-				t.Errorf("AuthzID(%q).IsAnonymous() = %t, want %t", tc.id, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestAuthzID_Split(t *testing.T) {
-	t.Parallel()
-
-	mustParse := func(s string) ldap.AuthzID {
-		t.Helper()
-		id, err := ldap.ParseAuthzID(s)
-		if err != nil {
-			t.Fatalf("ParseAuthzID(%q) error: %v", s, err)
-		}
-		return id
+		t.Fatalf("ParseAuthzID(custom) error = %v", err)
 	}
 
 	tests := map[string]struct {
 		id         ldap.AuthzID
+		wantStr    string
+		wantAnon   bool
 		wantPrefix string
 		wantValue  string
+		wantDN     ldap.DN
+		wantIsDN   bool
+		wantUser   string
+		wantIsUser bool
 	}{
-		"Anonymous":  {ldap.AuthzID{}, "", ""},
-		"EmptyDN":    {mustParse("dn:"), "", ""},
-		"LowerDN":    {mustParse("dn:cn=alice"), "dn", "cn=alice"},
-		"UpperDN":    {mustParse("DN:cn=bob"), "dn", "cn=bob"},
-		"EmptyUser":  {ldap.UserAuthzID(""), "u", ""},
-		"ExtraColon": {mustParse("X-Custom1:val:ue"), "x-custom1", "val:ue"},
+		"Zero": {
+			id:       ldap.AuthzID{},
+			wantAnon: true,
+		},
+		"EmptyDN": {
+			id:       ldap.DNAuthzID(""),
+			wantAnon: true,
+		},
+		"DN": {
+			id:         ldap.DNAuthzID("uid=alice,dc=example,dc=com"),
+			wantStr:    "dn:uid=alice,dc=example,dc=com",
+			wantPrefix: ldap.AuthzPrefixDN,
+			wantValue:  "uid=alice,dc=example,dc=com",
+			wantDN:     "uid=alice,dc=example,dc=com",
+			wantIsDN:   true,
+		},
+		"User": {
+			id:         ldap.UserAuthzID("alice"),
+			wantStr:    "u:alice",
+			wantPrefix: ldap.AuthzPrefixUser,
+			wantValue:  "alice",
+			wantUser:   "alice",
+			wantIsUser: true,
+		},
+		"EmptyUser": {
+			id:         ldap.UserAuthzID(""),
+			wantStr:    "u:",
+			wantPrefix: ldap.AuthzPrefixUser,
+			wantIsUser: true,
+		},
+		"Custom": {
+			id:         custom,
+			wantStr:    "x-custom1:val:ue",
+			wantPrefix: "x-custom1",
+			wantValue:  "val:ue",
+		},
 	}
+
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			p, v := tc.id.Split()
-			if p != tc.wantPrefix || v != tc.wantValue {
-				t.Errorf("AuthzID(%q).Split() = (%q, %q), want (%q, %q)",
-					tc.id, p, v, tc.wantPrefix, tc.wantValue)
+			if got := tc.id.String(); got != tc.wantStr {
+				t.Errorf("String() = %q, want %q", got, tc.wantStr)
 			}
-		})
-	}
-}
-
-func TestAuthzID_Accessors(t *testing.T) {
-	t.Parallel()
-
-	mustParse := func(s string) ldap.AuthzID {
-		t.Helper()
-		id, err := ldap.ParseAuthzID(s)
-		if err != nil {
-			t.Fatalf("ParseAuthzID(%q) error: %v", s, err)
-		}
-		return id
-	}
-
-	tests := map[string]struct {
-		id       ldap.AuthzID
-		wantDN   ldap.DN
-		wantIsDN bool
-		wantUser string
-		wantIsU  bool
-	}{
-		"Anonymous": {ldap.AuthzID{}, "", false, "", false},
-		"EmptyDN":   {ldap.DNAuthzID(""), "", false, "", false},
-		"DN":        {ldap.DNAuthzID("uid=alice,dc=example,dc=com"), "uid=alice,dc=example,dc=com", true, "", false},
-		"UpperDN":   {mustParse("DN:cn=bob"), "cn=bob", true, "", false},
-		"User":      {ldap.UserAuthzID("alice"), "", false, "alice", true},
-		"EmptyUser": {ldap.UserAuthzID(""), "", false, "", true},
-		"UpperUser": {mustParse("U:bob"), "", false, "bob", true},
-		"Custom":    {mustParse("x-custom:val"), "", false, "", false},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+			if got := tc.id.IsAnonymous(); got != tc.wantAnon {
+				t.Errorf("IsAnonymous() = %t, want %t", got, tc.wantAnon)
+			}
+			if p, v := tc.id.Split(); p != tc.wantPrefix || v != tc.wantValue {
+				t.Errorf("Split() = (%q, %q), want (%q, %q)", p, v, tc.wantPrefix, tc.wantValue)
+			}
 			if dn, ok := tc.id.DN(); ok != tc.wantIsDN || dn != tc.wantDN {
-				t.Errorf("AuthzID(%q).DN() = (%q, %t), want (%q, %t)", tc.id, dn, ok, tc.wantDN, tc.wantIsDN)
+				t.Errorf("DN() = (%q, %t), want (%q, %t)", dn, ok, tc.wantDN, tc.wantIsDN)
 			}
-			if u, ok := tc.id.Username(); ok != tc.wantIsU || u != tc.wantUser {
-				t.Errorf("AuthzID(%q).Username() = (%q, %t), want (%q, %t)", tc.id, u, ok, tc.wantUser, tc.wantIsU)
+			if u, ok := tc.id.Username(); ok != tc.wantIsUser || u != tc.wantUser {
+				t.Errorf("Username() = (%q, %t), want (%q, %t)", u, ok, tc.wantUser, tc.wantIsUser)
 			}
 		})
 	}
@@ -231,50 +143,47 @@ func TestAuthzID_TextMarshaling(t *testing.T) {
 		t.Fatalf("ParseAuthzID error: %v", err)
 	}
 
-	roundTrips := []ldap.AuthzID{
-		{},
-		ldap.DNAuthzID("cn=alice"),
-		ldap.UserAuthzID("alice"),
-		custom,
+	tests := map[string]ldap.AuthzID{
+		"Anonymous": {},
+		"DN":        ldap.DNAuthzID("cn=alice"),
+		"User":      ldap.UserAuthzID("alice"),
+		"Custom":    custom,
 	}
-	for _, want := range roundTrips {
-		data, err := want.MarshalText()
-		if err != nil {
-			t.Fatalf("MarshalText(%q) error: %v", want, err)
-		}
-		if string(data) != want.String() {
-			t.Errorf("MarshalText(%q) = %q, want %q", want, data, want.String())
-		}
+	for name, want := range tests {
+		t.Run(name, func(t *testing.T) {
+			data, err := want.MarshalText()
+			if err != nil {
+				t.Fatalf("MarshalText() error: %v", err)
+			}
+			if string(data) != want.String() {
+				t.Errorf("MarshalText() = %q, want %q", data, want.String())
+			}
 
-		appended, err := want.AppendText([]byte("pre:"))
-		if err != nil {
-			t.Fatalf("AppendText(%q) error: %v", want, err)
-		}
-		if string(appended) != "pre:"+want.String() {
-			t.Errorf("AppendText(%q) = %q, want %q", want, appended, "pre:"+want.String())
-		}
+			appended, err := want.AppendText([]byte("pre:"))
+			if err != nil {
+				t.Fatalf("AppendText() error: %v", err)
+			}
+			if string(appended) != "pre:"+want.String() {
+				t.Errorf("AppendText() = %q, want %q", appended, "pre:"+want.String())
+			}
 
-		var got ldap.AuthzID
-		if err := got.UnmarshalText(data); err != nil {
-			t.Fatalf("UnmarshalText(%q) error: %v", data, err)
-		}
-		if got != want {
-			t.Errorf("UnmarshalText(%q) = %q, want %q", data, got, want)
-		}
+			var got ldap.AuthzID
+			if err := got.UnmarshalText(data); err != nil {
+				t.Fatalf("UnmarshalText(%q) error: %v", data, err)
+			}
+			if got != want {
+				t.Errorf("UnmarshalText(%q) = %q, want %q", data, got, want)
+			}
+		})
 	}
 
-	// UnmarshalText normalizes uppercase prefixes and preserves receiver on error.
-	id := ldap.UserAuthzID("alice")
-	if err := id.UnmarshalText([]byte("no-colon")); err == nil {
-		t.Error("UnmarshalText(invalid) = nil, want error")
-	}
-	if id != ldap.UserAuthzID("alice") {
-		t.Errorf("receiver mutated on failed UnmarshalText: got %q", id)
-	}
-	if err := id.UnmarshalText([]byte("DN:cn=bob")); err != nil {
-		t.Fatalf("UnmarshalText(DN:cn=bob) error: %v", err)
-	}
-	if id != ldap.DNAuthzID("cn=bob") {
-		t.Errorf("UnmarshalText(DN:cn=bob) = %q, want %q", id, ldap.DNAuthzID("cn=bob"))
-	}
+	t.Run("UnmarshalErrorPreservesReceiver", func(t *testing.T) {
+		id := ldap.UserAuthzID("alice")
+		if err := id.UnmarshalText([]byte("no-colon")); err == nil {
+			t.Fatal("UnmarshalText(invalid) = nil, want error")
+		}
+		if id != ldap.UserAuthzID("alice") {
+			t.Errorf("receiver mutated on failed UnmarshalText: got %q", id)
+		}
+	})
 }

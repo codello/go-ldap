@@ -368,7 +368,6 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			want := mustHex(t, tc.wire)
 
 			got, err := ber.Marshal(tc.msg, ldap.EncodingOptions)
@@ -388,153 +387,135 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 			}
 		})
 	}
-}
 
-func TestMessage_SimpleAuthNil(t *testing.T) {
-	t.Parallel()
-
-	msg := ldap.Message{
-		ID: 1,
-		Op: &ldap.BindRequest{
-			Version:        3,
-			Authentication: &ldap.SimpleAuth{},
-		},
-	}
-	got, err := ber.Marshal(msg, ldap.EncodingOptions)
-	if err != nil {
-		t.Fatalf("Marshal(SimpleAuth(nil)) error = %v", err)
-	}
-	want := mustHex(t, "30 0c 02 01 01 60 07 02 01 03 04 00 80 00")
-	if !bytes.Equal(got, want) {
-		t.Errorf("Marshal() = % x, want % x", got, want)
-	}
+	t.Run("SimpleAuthNilEncodesEmpty", func(t *testing.T) {
+		msg := ldap.Message{
+			ID: 1,
+			Op: &ldap.BindRequest{
+				Version:        3,
+				Authentication: &ldap.SimpleAuth{},
+			},
+		}
+		got, err := ber.Marshal(msg, ldap.EncodingOptions)
+		if err != nil {
+			t.Fatalf("Marshal() error = %v", err)
+		}
+		want := mustHex(t, "30 0c 02 01 01 60 07 02 01 03 04 00 80 00")
+		if !bytes.Equal(got, want) {
+			t.Errorf("Marshal() = % x, want % x", got, want)
+		}
+	})
 }
 
 func TestMessage_BERProfile(t *testing.T) {
 	t.Parallel()
 
-	t.Run("Accepted", func(t *testing.T) {
-		t.Parallel()
-		cases := map[string]struct {
-			wire string
-			want ldap.Message
-		}{
-			"NonMinimalDefiniteLength": {
-				// UnbindRequest with long-form definite length 0x81 0x05 (RFC 4511 §5.1).
-				wire: "30 81 05 02 01 02 42 00",
-				want: ldap.Message{ID: 2, Op: &ldap.UnbindRequest{}},
+	accepted := map[string]struct {
+		wire string
+		want ldap.Message
+	}{
+		// UnbindRequest with long-form definite length 0x81 0x05 (RFC 4511 §5.1).
+		"NonMinimalDefiniteLength": {
+			wire: "30 81 05 02 01 02 42 00",
+			want: ldap.Message{ID: 2, Op: &ldap.UnbindRequest{}},
+		},
+		"ExplicitDefaultCriticalityFalse": {
+			wire: "30 0f 02 01 01 42 00 a0 08 30 06 04 01 31 01 01 00",
+			want: ldap.Message{
+				ID:       1,
+				Op:       &ldap.UnbindRequest{},
+				Controls: []ldap.Control{{Type: "1"}},
 			},
-			"ExplicitDefaultCriticalityFalse": {
-				wire: "30 0f 02 01 01 42 00 a0 08 30 06 04 01 31 01 01 00",
-				want: ldap.Message{
-					ID:       1,
-					Op:       &ldap.UnbindRequest{},
-					Controls: []ldap.Control{{Type: "1"}},
-				},
-			},
-		}
-		for name, tc := range cases {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				var got ldap.Message
-				if err := ber.Unmarshal(mustHex(t, tc.wire), &got, ldap.EncodingOptions); err != nil {
-					t.Fatalf("Unmarshal() error = %v", err)
-				}
-				if !reflect.DeepEqual(got, tc.want) {
-					t.Errorf("Unmarshal() = %#v, want %#v", got, tc.want)
-				}
-			})
-		}
-	})
+		},
+	}
+	for name, tc := range accepted {
+		t.Run("Accepted/"+name, func(t *testing.T) {
+			var got ldap.Message
+			if err := ber.Unmarshal(mustHex(t, tc.wire), &got, ldap.EncodingOptions); err != nil {
+				t.Fatalf("Unmarshal() error = %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("Unmarshal() = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
 
-	t.Run("Rejected", func(t *testing.T) {
-		t.Parallel()
-		cases := map[string]string{
-			// Indefinite length on outer SEQUENCE.
-			"IndefiniteLength": "30 80 02 01 02 42 00 00 00",
-			// Constructed OCTET STRING for BindRequest.name.
-			"ConstructedString": "30 0e 02 01 01 60 09 02 01 03 24 02 04 00 80 00",
-			// BOOLEAN TRUE encoded as 0x01 instead of 0xFF in Control.criticality.
-			"BooleanTrueNot0xFF": "30 0f 02 01 01 42 00 a0 08 30 06 04 01 31 01 01 01",
-		}
-		for name, hexWire := range cases {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				var msg ldap.Message
-				if err := ber.Unmarshal(mustHex(t, hexWire), &msg, ldap.EncodingOptions); err == nil {
-					t.Errorf("Unmarshal() = nil, want error for %s", name)
-				}
-			})
-		}
-	})
+	rejected := map[string]string{
+		// Indefinite length on outer SEQUENCE.
+		"IndefiniteLength": "30 80 02 01 02 42 00 00 00",
+		// Constructed OCTET STRING for BindRequest.name.
+		"ConstructedString": "30 0e 02 01 01 60 09 02 01 03 24 02 04 00 80 00",
+		// BOOLEAN TRUE encoded as 0x01 instead of 0xFF in Control.criticality.
+		"BooleanTrueNot0xFF": "30 0f 02 01 01 42 00 a0 08 30 06 04 01 31 01 01 01",
+	}
+	for name, hexWire := range rejected {
+		t.Run("Rejected/"+name, func(t *testing.T) {
+			var msg ldap.Message
+			if err := ber.Unmarshal(mustHex(t, hexWire), &msg, ldap.EncodingOptions); err == nil {
+				t.Errorf("Unmarshal() = nil, want error")
+			}
+		})
+	}
 }
 
 func TestMessage_Constraints(t *testing.T) {
 	t.Parallel()
 
-	t.Run("EncodeRejected", func(t *testing.T) {
-		t.Parallel()
-		cases := map[string]ldap.Message{
-			"MessageIDOverflow": {ID: 1 << 31, Op: &ldap.UnbindRequest{}},
-			"BindVersionZero":   {ID: 1, Op: &ldap.BindRequest{Version: 0, Authentication: &ldap.SimpleAuth{}}},
-			"BindVersion128":    {ID: 1, Op: &ldap.BindRequest{Version: 128, Authentication: &ldap.SimpleAuth{}}},
-			"AbandonIDOverflow": {ID: 1, Op: &ldap.AbandonRequest{MessageID: 1 << 31}},
-			"EmptyReferral": {
-				ID: 1,
-				Op: &ldap.BindResponse{Code: ldap.ResultReferral, Referral: []ldap.URI{}},
+	encodeRejected := map[string]ldap.Message{
+		"MessageIDOverflow": {ID: 1 << 31, Op: &ldap.UnbindRequest{}},
+		"BindVersionZero":   {ID: 1, Op: &ldap.BindRequest{Version: 0, Authentication: &ldap.SimpleAuth{}}},
+		"BindVersion128":    {ID: 1, Op: &ldap.BindRequest{Version: 128, Authentication: &ldap.SimpleAuth{}}},
+		"AbandonIDOverflow": {ID: 1, Op: &ldap.AbandonRequest{MessageID: 1 << 31}},
+		"EmptyReferral": {
+			ID: 1,
+			Op: &ldap.BindResponse{Code: ldap.ResultReferral, Referral: []ldap.URI{}},
+		},
+		"EmptySearchResultReference": {
+			ID: 1,
+			Op: &ldap.SearchResultReference{},
+		},
+		"EmptyAttributeValues": {
+			ID: 1,
+			Op: &ldap.AddRequest{
+				Entry:      "cn=a",
+				Attributes: []ldap.Attribute{{Type: "cn"}},
 			},
-			"EmptySearchResultReference": {
-				ID: 1,
-				Op: &ldap.SearchResultReference{},
-			},
-			"EmptyAttributeValues": {
-				ID: 1,
-				Op: &ldap.AddRequest{
-					Entry:      "cn=a",
-					Attributes: []ldap.Attribute{{Type: "cn"}},
-				},
-			},
-		}
-		for name, msg := range cases {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				if _, err := ber.Marshal(msg, ldap.EncodingOptions); err == nil {
-					t.Error("Marshal() = nil, want constraint error")
-				}
-			})
-		}
-	})
+		},
+	}
+	for name, msg := range encodeRejected {
+		t.Run("EncodeRejected/"+name, func(t *testing.T) {
+			if _, err := ber.Marshal(msg, ldap.EncodingOptions); err == nil {
+				t.Error("Marshal() = nil, want constraint error")
+			}
+		})
+	}
 
-	t.Run("DecodeRejected", func(t *testing.T) {
-		t.Parallel()
-		cases := map[string]string{
-			// MessageID = -1
-			"NegativeMessageID": "30 05 02 01 ff 42 00",
-			// MessageID = 2147483648 (2^31)
-			"MessageIDOverflow": "30 09 02 05 0080000000 42 00",
-			// BindRequest version = 0
-			"BindVersionZero": "30 0c 02 01 01 60 07 02 01 00 04 00 80 00",
-			// BindRequest version = 128
-			"BindVersion128": "30 0d 02 01 01 60 08 02 02 0080 04 00 80 00",
-			// AbandonRequest = -1
-			"NegativeAbandonID": "30 06 02 01 01 50 01 ff",
-			// Empty Referral SEQUENCE ([3] length 0)
-			"EmptyReferral": "30 0e 02 01 01 61 09 0a 01 0a 04 00 04 00 a3 00",
-			// Empty SearchResultReference ([APPLICATION 19] length 0)
-			"EmptySearchResultReference": "30 05 02 01 01 73 00",
-			// AddRequest with Attribute having empty vals SET
-			"EmptyAttributeValues": "30 13 02 01 01 68 0e 04 04 636e3d61 30 06 30 04 04 00 31 00",
-		}
-		for name, hexWire := range cases {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				var msg ldap.Message
-				if err := ber.Unmarshal(mustHex(t, hexWire), &msg, ldap.EncodingOptions); err == nil {
-					t.Error("Unmarshal() = nil, want constraint error")
-				}
-			})
-		}
-	})
+	decodeRejected := map[string]string{
+		// MessageID = -1
+		"NegativeMessageID": "30 05 02 01 ff 42 00",
+		// MessageID = 2147483648 (2^31)
+		"MessageIDOverflow": "30 09 02 05 0080000000 42 00",
+		// BindRequest version = 0
+		"BindVersionZero": "30 0c 02 01 01 60 07 02 01 00 04 00 80 00",
+		// BindRequest version = 128
+		"BindVersion128": "30 0d 02 01 01 60 08 02 02 0080 04 00 80 00",
+		// AbandonRequest = -1
+		"NegativeAbandonID": "30 06 02 01 01 50 01 ff",
+		// Empty Referral SEQUENCE ([3] length 0)
+		"EmptyReferral": "30 0e 02 01 01 61 09 0a 01 0a 04 00 04 00 a3 00",
+		// Empty SearchResultReference ([APPLICATION 19] length 0)
+		"EmptySearchResultReference": "30 05 02 01 01 73 00",
+		// AddRequest with Attribute having empty vals SET
+		"EmptyAttributeValues": "30 13 02 01 01 68 0e 04 04 636e3d61 30 06 30 04 04 00 31 00",
+	}
+	for name, hexWire := range decodeRejected {
+		t.Run("DecodeRejected/"+name, func(t *testing.T) {
+			var msg ldap.Message
+			if err := ber.Unmarshal(mustHex(t, hexWire), &msg, ldap.EncodingOptions); err == nil {
+				t.Error("Unmarshal() = nil, want constraint error")
+			}
+		})
+	}
 }
 
 func TestMessage_Extensibility(t *testing.T) {
@@ -580,7 +561,6 @@ func TestMessage_Extensibility(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			var got ldap.Message
 			if err := ber.Unmarshal(mustHex(t, tc.wire), &got, ldap.EncodingOptions); err != nil {
 				t.Fatalf("Unmarshal() error = %v", err)
@@ -620,7 +600,6 @@ func TestEnumString(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			if got := tc.v.String(); got != tc.want {
 				t.Errorf("String() = %q, want %q", got, tc.want)
 			}
@@ -650,7 +629,6 @@ func TestError_Error(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			if got := tc.err.Error(); got != tc.want {
 				t.Errorf("Error() = %q, want %q", got, tc.want)
 			}
@@ -705,7 +683,6 @@ func TestOID_IsValid(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			if got := tc.oid.IsValid(); got != tc.want {
 				t.Errorf("OID(%q).IsValid() = %t, want %t", tc.oid, got, tc.want)
 			}
