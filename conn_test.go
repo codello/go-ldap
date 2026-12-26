@@ -256,18 +256,21 @@ func TestConn_ReadErrors(t *testing.T) {
 	}{
 		"IndefiniteLength": {
 			setup: func(t *testing.T, client net.Conn, _ *ldap.Conn) {
+				t.Helper()
 				go func() { _, _ = client.Write(mustHex(t, "30 80 02 01 01 42 00 00 00")) }()
 			},
 			wantDec: true,
 		},
 		"WrongOuterTag": {
 			setup: func(t *testing.T, client net.Conn, _ *ldap.Conn) {
+				t.Helper()
 				go func() { _, _ = client.Write(mustHex(t, "04 03 66 6f 6f")) }()
 			},
 			wantDec: true,
 		},
 		"InvalidSubstringsOrder": {
 			setup: func(t *testing.T, client net.Conn, _ *ldap.Conn) {
+				t.Helper()
 				wire := "30 28 02 01 01 " +
 					"63 23 " +
 					"04 00 0a 01 00 0a 01 00 02 01 00 02 01 00 01 01 00 " +
@@ -279,6 +282,7 @@ func TestConn_ReadErrors(t *testing.T) {
 		},
 		"TruncatedStream": {
 			setup: func(t *testing.T, client net.Conn, _ *ldap.Conn) {
+				t.Helper()
 				go func() {
 					_, _ = client.Write(mustHex(t, "30 0c 02 01 01"))
 					_ = client.Close()
@@ -288,6 +292,7 @@ func TestConn_ReadErrors(t *testing.T) {
 		},
 		"ReadDeadlineIsTransportError": {
 			setup: func(t *testing.T, _ net.Conn, server *ldap.Conn) {
+				t.Helper()
 				if err := server.NetConn().SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
 					t.Fatalf("SetReadDeadline() error = %v", err)
 				}
@@ -473,7 +478,7 @@ func TestConn_Upgrade(t *testing.T) {
 		wantErr error
 	}{
 		"NilConnReturned": {
-			fn: func(net.Conn) (net.Conn, error) { return nil, nil },
+			fn: func(net.Conn) (net.Conn, error) { return nil, nil }, //nolint:nilnil // Tests Upgrade rejecting (nil, nil).
 		},
 		"ErrorReturned": {
 			fn:      func(net.Conn) (net.Conn, error) { return nil, sentinel },

@@ -368,6 +368,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			want := mustHex(t, tc.wire)
 
 			got, err := ber.Marshal(tc.msg, ldap.EncodingOptions)
@@ -389,6 +390,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 	}
 
 	t.Run("SimpleAuthNilEncodesEmpty", func(t *testing.T) {
+		t.Parallel()
 		msg := ldap.Message{
 			ID: 1,
 			Op: &ldap.BindRequest{
@@ -430,6 +432,7 @@ func TestMessage_BERProfile(t *testing.T) {
 	}
 	for name, tc := range accepted {
 		t.Run("Accepted/"+name, func(t *testing.T) {
+			t.Parallel()
 			var got ldap.Message
 			if err := ber.Unmarshal(mustHex(t, tc.wire), &got, ldap.EncodingOptions); err != nil {
 				t.Fatalf("Unmarshal() error = %v", err)
@@ -450,6 +453,7 @@ func TestMessage_BERProfile(t *testing.T) {
 	}
 	for name, hexWire := range rejected {
 		t.Run("Rejected/"+name, func(t *testing.T) {
+			t.Parallel()
 			var msg ldap.Message
 			if err := ber.Unmarshal(mustHex(t, hexWire), &msg, ldap.EncodingOptions); err == nil {
 				t.Errorf("Unmarshal() = nil, want error")
@@ -484,6 +488,7 @@ func TestMessage_Constraints(t *testing.T) {
 	}
 	for name, msg := range encodeRejected {
 		t.Run("EncodeRejected/"+name, func(t *testing.T) {
+			t.Parallel()
 			if _, err := ber.Marshal(msg, ldap.EncodingOptions); err == nil {
 				t.Error("Marshal() = nil, want constraint error")
 			}
@@ -510,6 +515,7 @@ func TestMessage_Constraints(t *testing.T) {
 	}
 	for name, hexWire := range decodeRejected {
 		t.Run("DecodeRejected/"+name, func(t *testing.T) {
+			t.Parallel()
 			var msg ldap.Message
 			if err := ber.Unmarshal(mustHex(t, hexWire), &msg, ldap.EncodingOptions); err == nil {
 				t.Error("Unmarshal() = nil, want constraint error")
@@ -561,6 +567,7 @@ func TestMessage_Extensibility(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			var got ldap.Message
 			if err := ber.Unmarshal(mustHex(t, tc.wire), &got, ldap.EncodingOptions); err != nil {
 				t.Fatalf("Unmarshal() error = %v", err)
@@ -600,6 +607,7 @@ func TestEnumString(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			if got := tc.v.String(); got != tc.want {
 				t.Errorf("String() = %q, want %q", got, tc.want)
 			}
@@ -629,6 +637,7 @@ func TestError_Error(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			if got := tc.err.Error(); got != tc.want {
 				t.Errorf("Error() = %q, want %q", got, tc.want)
 			}
@@ -683,6 +692,7 @@ func TestOID_IsValid(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			if got := tc.oid.IsValid(); got != tc.want {
 				t.Errorf("OID(%q).IsValid() = %t, want %t", tc.oid, got, tc.want)
 			}

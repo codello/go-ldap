@@ -56,7 +56,7 @@ func ParseAuthzID(s string) (AuthzID, error) {
 	if !utf8.ValidString(val) {
 		return AuthzID{}, errors.New("ldap: invalid authzId: value is not valid UTF-8")
 	}
-	// TODO: Validate DN syntax for AuthzPrefixDN once DN.IsValid is implemented.
+	// TODO Validate DN syntax for AuthzPrefixDN once DN.IsValid is implemented.
 	prefix := strings.ToLower(p)
 	if prefix == AuthzPrefixDN && val == "" {
 		return AuthzID{}, nil

@@ -96,6 +96,7 @@ func TestFilter_WireRoundTrip(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			want := mustHex(t, tc.wire)
 
 			got, err := ber.Marshal(&tc.filter, ldap.EncodingOptions)
@@ -128,6 +129,7 @@ func TestFilter_EncodeRejected(t *testing.T) {
 	}
 	for name, f := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			if _, err := ber.Marshal(&f, ldap.EncodingOptions); err == nil {
 				t.Error("Marshal() = nil, want constraint error")
 			}
@@ -147,6 +149,7 @@ func TestFilter_InvalidDecode(t *testing.T) {
 	}
 	for name, hexWire := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			var f ldapfilter.Filter
 			if err := ber.Unmarshal(mustHex(t, hexWire), &f, ldap.EncodingOptions); err == nil {
 				t.Errorf("Unmarshal() = %#v, want error", f)

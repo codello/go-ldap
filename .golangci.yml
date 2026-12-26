@@ -1,13 +1,175 @@
+# Policy: enable all linters. Disable only the linters that contradict:
+#   [EG]  Effective Go             https://go.dev/doc/effective_go
+#   [CRC] Go Code Review Comments  https://go.dev/wiki/CodeReviewComments
+#   [GSG] Google Go Style Guide    https://google.github.io/styleguide/go/guide
+#     (and its Decisions page,     https://google.github.io/styleguide/go/decisions)
+#
+# Each disabled linter names the section that it contradicts.
+
 version: "2"
 
 linters:
+  default: all
+  disable:
+    # [EG] "Errors" and [CRC] "Error Strings" use errors.New and fmt.Errorf to
+    # make errors. err113 requires package-level sentinel errors for all
+    # errors.
+    - err113
+
+    # [EG] "Allocation with new": the zero value of a type is useful, so
+    # idiomatic Go omits fields that have their zero value. exhaustruct requires
+    # all fields.
+    - exhaustruct_v5
+    - exhaustruct
+
+    # depguard controls the dependencies.
+    - gomodguard_v2
+    - gomodguard
+
+    # [EG] "The init function" uses init for setup that declarations cannot
+    # express. gochecknoinits forbids init.
+    - gochecknoinits
+
+    # [CRC] "Line Length" and [GSG Decisions] "Line length": Go has no fixed
+    # line length limit.
+    - lll
+
+    # [EG] "Formatting" and [CRC] "Gofmt": gofmt sets the layout. The examples
+    # in [EG] fail the blank-line rules of nlreturn and wsl.
+    - nlreturn
+    - wsl_v5
+    - wsl
+
+    # [EG] "If" uses `if err := f(); err != nil { ... }`. noinlineerr forbids
+    # this form.
+    - noinlineerr
+
+    # [EG] "Named result parameters" and [CRC] "Named Result Parameters" allow
+    # named results. nonamedreturns forbids them.
+    - nonamedreturns
+
+    # [CRC] "Variable Names" and [GSG Decisions] "Variable names": short names
+    # are preferred in small scopes. varnamelen forbids short names.
+    - varnamelen
+
+    # The standard library and [GSG] use tests in the same package and in a
+    # separate _test package. testpackage forbids tests in the same package.
+    - testpackage
+
+    # The standard library writes repeated strings with a fixed meaning as
+    # literals, for example the operation names in os.PathError ("read",
+    # "write"). goconst requires a constant, which adds no information.
+    - goconst
+
+    # Switches can handle a subset of states and let remaining values fall
+    # through to the code after the switch.
+    - exhaustive
+
+    # [EG] "Interface conversions and type assertions" uses type assertions
+    # without a check where an invariant makes sure of the type.
+    - forcetypeassert
+
+    # The order of struct fields is the order of the ASN.1 CHOICE or SEQUENCE
+    # components, including asn1.Extensible. embeddedstructfieldcheck requires
+    # embedded fields first.
+    - embeddedstructfieldcheck
+
+    # [GSG Best Practices] "Global state" permits global state that does not
+    # change the behavior for clients. This module uses it only for logically
+    # constant values such as shared ASN.1 schemas and sentinel errors.
+    - gochecknoglobals
+
+    # Cyclomatic complexity counts each case of a switch. Protocol dispatchers
+    # and session loops have many simple cases and are easy to read.
+    - cyclop
+    - gocyclo
+    - gocognit
+
+    # [CRC] and [GSG] have no fixed limit for the length of a function (see
+    # lll).
+    - funlen
+
+    # Conn and Server return underlying ASN.1, network, and context errors
+    # unchanged. io.EOF must not be wrapped. wrapcheck requires wrapping at
+    # each package boundary.
+    - wrapcheck
+
+    # The numbers come from RFC 4511: ASN.1 tag numbers, protocol version, and
+    # encoding constants. A name does not make them clearer.
+    - mnd
+
+  settings:
+    # The module depends only on the standard library and codello.dev/asn1.
+    depguard:
+      rules:
+        main:
+          list-mode: strict
+          allow:
+            - $gostd
+            - codello.dev/asn1
+            - codello.dev/ldap
+
+    # Conn.ReadMessage follows the io.Reader contract and returns io.EOF
+    # without wrapping.
+    errorlint:
+      comparison: false
+
+    # Methods are ordered by topic, as in bufio.Reader. Only the position of
+    # constructors is checked.
+    funcorder:
+      struct-method: false
+
+    # ProtocolDefaults is middleware returning Handler. Result.ToResponse
+    # returns the Response choice interface for an operation.
+    ireturn:
+      allow:
+        - anon
+        - error
+        - empty
+        - stdlib
+        - generic
+        - codello.dev/ldap.Handler
+        - codello.dev/ldap.Response
+
+    # Each nolint directive must name the linter and give a reason. nolintlint
+    # reports unused directives.
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
   exclusions:
     rules:
+      # Tests have fewer rules:
+      #   - Table-driven tests ([GSG Best Practices] "Test tables") are long and
+      #     repetitive by design: dupl, nestif, maintidx.
+      #   - Tests are not an attack surface: gosec.
+      #   - The performance of tests is not important: prealloc, perfsprint.
+      - path: _test\.go
+        linters:
+          - dupl
+          - gosec
+          - maintidx
+          - nestif
+          - perfsprint
+          - prealloc
+
       # The notation of a tag is its class and its number, also for number 0.
       - text: 'SA4016: .*Class\w* \| 0 always equals'
         linters:
           - staticcheck
+
       # Deferred Close calls are best-effort cleanup.
       - source: '^\s*defer\s+.*\.Close\(\)$'
         linters:
           - errcheck
+
+      # Session.Upgrade runs the TLS handshake under the session context, not
+      # the request context.
+      - text: 'Function `Upgrade->tlsHandshake` should pass the context parameter'
+        linters:
+          - contextcheck
+
+formatters:
+  # [CRC] "Imports": goimports sorts and groups the imports.
+  enable:
+    - goimports

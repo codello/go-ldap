@@ -257,7 +257,7 @@ func (Result) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (BindRequest) ASN1Schema() *asn1.Schema {
+func (*BindRequest) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "BindRequest",
 		Builtin:  asn1.BuiltinSequence,
@@ -278,7 +278,7 @@ func (BindRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (SimpleAuth) ASN1Schema() *asn1.Schema {
+func (*SimpleAuth) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:    "SimpleAuth",
 		Builtin: asn1.BuiltinOctetString,
@@ -286,13 +286,13 @@ func (SimpleAuth) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Value implements [asn1.Valuer].
-func (a SimpleAuth) ASN1Value() (any, error) { return a.Password, nil }
+func (a *SimpleAuth) ASN1Value() (any, error) { return a.Password, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (a *SimpleAuth) SetASN1Value(decode func(any) error) error { return decode(&a.Password) }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (SASLCredentials) ASN1Schema() *asn1.Schema {
+func (*SASLCredentials) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:    "SaslCredentials",
 		Builtin: asn1.BuiltinSequence,
@@ -305,7 +305,7 @@ func (SASLCredentials) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (BindResponse) ASN1Schema() *asn1.Schema {
+func (*BindResponse) ASN1Schema() *asn1.Schema {
 	s := Result{}.ASN1Schema()
 	s.Name = "BindResponse"
 	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 1}}
@@ -319,7 +319,7 @@ func (BindResponse) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (UnbindRequest) ASN1Schema() *asn1.Schema {
+func (*UnbindRequest) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "UnbindRequest",
 		Builtin:  asn1.BuiltinNull,
@@ -355,7 +355,7 @@ func (DerefAliases) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (SearchRequest) ASN1Schema() *asn1.Schema {
+func (*SearchRequest) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "SearchRequest",
 		Builtin:  asn1.BuiltinSequence,
@@ -397,7 +397,7 @@ func (SearchRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (SearchResultEntry) ASN1Schema() *asn1.Schema {
+func (*SearchResultEntry) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "SearchResultEntry",
 		Builtin:  asn1.BuiltinSequence,
@@ -421,7 +421,7 @@ func (SearchResultEntry) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (SearchResultDone) ASN1Schema() *asn1.Schema {
+func (*SearchResultDone) ASN1Schema() *asn1.Schema {
 	s := Result{}.ASN1Schema()
 	s.Name = "SearchResultDone"
 	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 5}}
@@ -429,7 +429,7 @@ func (SearchResultDone) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (SearchResultReference) ASN1Schema() *asn1.Schema {
+func (*SearchResultReference) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "SearchResultReference",
 		Builtin:  asn1.BuiltinSequenceOf,
@@ -445,7 +445,7 @@ func (SearchResultReference) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Value implements [asn1.Valuer].
-func (r SearchResultReference) ASN1Value() (any, error) { return r.URIs, nil }
+func (r *SearchResultReference) ASN1Value() (any, error) { return r.URIs, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (r *SearchResultReference) SetASN1Value(decode func(any) error) error { return decode(&r.URIs) }
@@ -476,7 +476,7 @@ func (ModifyChange) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (ModifyRequest) ASN1Schema() *asn1.Schema {
+func (*ModifyRequest) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "ModifyRequest",
 		Builtin:  asn1.BuiltinSequence,
@@ -499,7 +499,7 @@ func (ModifyRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (ModifyResponse) ASN1Schema() *asn1.Schema {
+func (*ModifyResponse) ASN1Schema() *asn1.Schema {
 	s := Result{}.ASN1Schema()
 	s.Name = "ModifyResponse"
 	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 7}}
@@ -507,7 +507,7 @@ func (ModifyResponse) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (AddRequest) ASN1Schema() *asn1.Schema {
+func (*AddRequest) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "AddRequest",
 		Builtin:  asn1.BuiltinSequence,
@@ -531,7 +531,7 @@ func (AddRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (AddResponse) ASN1Schema() *asn1.Schema {
+func (*AddResponse) ASN1Schema() *asn1.Schema {
 	s := Result{}.ASN1Schema()
 	s.Name = "AddResponse"
 	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 9}}
@@ -539,7 +539,7 @@ func (AddResponse) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (DelRequest) ASN1Schema() *asn1.Schema {
+func (*DelRequest) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "DelRequest",
 		Builtin:  asn1.BuiltinOctetString,
@@ -548,13 +548,13 @@ func (DelRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Value implements [asn1.Valuer].
-func (r DelRequest) ASN1Value() (any, error) { return r.Entry, nil }
+func (r *DelRequest) ASN1Value() (any, error) { return r.Entry, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (r *DelRequest) SetASN1Value(decode func(any) error) error { return decode(&r.Entry) }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (DelResponse) ASN1Schema() *asn1.Schema {
+func (*DelResponse) ASN1Schema() *asn1.Schema {
 	s := Result{}.ASN1Schema()
 	s.Name = "DelResponse"
 	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 11}}
@@ -562,7 +562,7 @@ func (DelResponse) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (ModifyDNRequest) ASN1Schema() *asn1.Schema {
+func (*ModifyDNRequest) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "ModifyDNRequest",
 		Builtin:  asn1.BuiltinSequence,
@@ -583,7 +583,7 @@ func (ModifyDNRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (ModifyDNResponse) ASN1Schema() *asn1.Schema {
+func (*ModifyDNResponse) ASN1Schema() *asn1.Schema {
 	s := Result{}.ASN1Schema()
 	s.Name = "ModifyDNResponse"
 	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 13}}
@@ -591,7 +591,7 @@ func (ModifyDNResponse) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (CompareRequest) ASN1Schema() *asn1.Schema {
+func (*CompareRequest) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "CompareRequest",
 		Builtin:  asn1.BuiltinSequence,
@@ -605,7 +605,7 @@ func (CompareRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (CompareResponse) ASN1Schema() *asn1.Schema {
+func (*CompareResponse) ASN1Schema() *asn1.Schema {
 	s := Result{}.ASN1Schema()
 	s.Name = "CompareResponse"
 	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 15}}
@@ -613,7 +613,7 @@ func (CompareResponse) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (AbandonRequest) ASN1Schema() *asn1.Schema {
+func (*AbandonRequest) ASN1Schema() *asn1.Schema {
 	s := MessageID(0).ASN1Schema()
 	s.Name = "AbandonRequest"
 	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 16}}
@@ -621,13 +621,13 @@ func (AbandonRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Value implements [asn1.Valuer].
-func (r AbandonRequest) ASN1Value() (any, error) { return r.MessageID, nil }
+func (r *AbandonRequest) ASN1Value() (any, error) { return r.MessageID, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (r *AbandonRequest) SetASN1Value(decode func(any) error) error { return decode(&r.MessageID) }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (ExtendedRequest) ASN1Schema() *asn1.Schema {
+func (*ExtendedRequest) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "ExtendedRequest",
 		Builtin:  asn1.BuiltinSequence,
@@ -641,7 +641,7 @@ func (ExtendedRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (ExtendedResponse) ASN1Schema() *asn1.Schema {
+func (*ExtendedResponse) ASN1Schema() *asn1.Schema {
 	s := Result{}.ASN1Schema()
 	s.Name = "ExtendedResponse"
 	s.Taggings = []asn1.Tagging{{Tag: asn1.ClassApplication | 24}}
@@ -664,7 +664,7 @@ func (ExtendedResponse) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (IntermediateResponse) ASN1Schema() *asn1.Schema {
+func (*IntermediateResponse) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:     "IntermediateResponse",
 		Builtin:  asn1.BuiltinSequence,

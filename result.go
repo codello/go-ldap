@@ -17,6 +17,31 @@ type Result struct {
 	Referral          []URI
 }
 
+// ToResponse returns the [Response] for op carrying r, or nil if op is not a
+// [Request] that expects a response.
+func (r Result) ToResponse(op Operation) Response {
+	switch op.(type) {
+	case *BindRequest:
+		return &BindResponse{Result: r}
+	case *SearchRequest:
+		return &SearchResultDone{Result: r}
+	case *ModifyRequest:
+		return &ModifyResponse{Result: r}
+	case *AddRequest:
+		return &AddResponse{Result: r}
+	case *DelRequest:
+		return &DelResponse{Result: r}
+	case *ModifyDNRequest:
+		return &ModifyDNResponse{Result: r}
+	case *CompareRequest:
+		return &CompareResponse{Result: r}
+	case *ExtendedRequest:
+		return &ExtendedResponse{Result: r}
+	default:
+		return nil
+	}
+}
+
 // Error is an error carrying an LDAP [Result].
 type Error struct {
 	Result

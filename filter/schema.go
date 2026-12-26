@@ -46,7 +46,7 @@ func (filterAlts) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (And) ASN1Schema() *asn1.Schema {
+func (*And) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Builtin: asn1.BuiltinSetOf,
 		Constraints: &asn1.Constraints{
@@ -60,7 +60,7 @@ func (And) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (Or) ASN1Schema() *asn1.Schema {
+func (*Or) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Builtin: asn1.BuiltinSetOf,
 		Constraints: &asn1.Constraints{
@@ -74,19 +74,19 @@ func (Or) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Value implements [asn1.Valuer].
-func (f Not) ASN1Value() (any, error) { return &f.Filter, nil }
+func (f *Not) ASN1Value() (any, error) { return &f.Filter, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (f *Not) SetASN1Value(decode func(any) error) error { return decode(&f.Filter) }
 
 // ASN1Value implements [asn1.Valuer].
-func (f Present) ASN1Value() (any, error) { return f.Attribute, nil }
+func (f *Present) ASN1Value() (any, error) { return f.Attribute, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (f *Present) SetASN1Value(decode func(any) error) error { return decode(&f.Attribute) }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (Equal) ASN1Schema() *asn1.Schema {
+func (*Equal) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:    "AttributeValueAssertion",
 		Builtin: asn1.BuiltinSequence,
@@ -99,7 +99,7 @@ func (Equal) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (GreaterOrEqual) ASN1Schema() *asn1.Schema {
+func (*GreaterOrEqual) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:    "AttributeValueAssertion",
 		Builtin: asn1.BuiltinSequence,
@@ -112,7 +112,7 @@ func (GreaterOrEqual) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (LessOrEqual) ASN1Schema() *asn1.Schema {
+func (*LessOrEqual) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:    "AttributeValueAssertion",
 		Builtin: asn1.BuiltinSequence,
@@ -125,7 +125,7 @@ func (LessOrEqual) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (ApproxMatch) ASN1Schema() *asn1.Schema {
+func (*ApproxMatch) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:    "AttributeValueAssertion",
 		Builtin: asn1.BuiltinSequence,
@@ -166,7 +166,7 @@ type substringsWire struct {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (Substrings) ASN1Schema() *asn1.Schema {
+func (*Substrings) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:    "SubstringFilter",
 		Builtin: asn1.BuiltinSequence,
@@ -191,7 +191,7 @@ func (Substrings) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Value implements [asn1.Valuer].
-func (f Substrings) ASN1Value() (any, error) {
+func (f *Substrings) ASN1Value() (any, error) {
 	parts := make([]substringWire, 0, len(f.Any)+2)
 	if f.Initial != nil {
 		parts = append(parts, substringWire{Initial: f.Initial})
@@ -239,7 +239,7 @@ func (f *Substrings) SetASN1Value(decode func(any) error) error {
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
-func (ExtensibleMatch) ASN1Schema() *asn1.Schema {
+func (*ExtensibleMatch) ASN1Schema() *asn1.Schema {
 	return &asn1.Schema{
 		Name:    "MatchingRuleAssertion",
 		Builtin: asn1.BuiltinSequence,
@@ -275,7 +275,7 @@ func (ExtensibleMatch) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Validate implements [asn1.Validator].
-func (f ExtensibleMatch) ASN1Validate() error {
+func (f *ExtensibleMatch) ASN1Validate() error {
 	if f.MatchingRule == "" && f.Attribute == "" {
 		return errors.New("ldap/filter: extensibleMatch requires matchingRule or attribute")
 	}

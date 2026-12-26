@@ -16,8 +16,9 @@ import (
 //   - [UnbindRequest] calls next, then closes the session.
 //   - [BindRequest] abandons and waits for all in-flight requests and resets
 //     the session authorization identity to anonymous. If the protocol version
-//     is not 3, it responds with [ResultProtocolError] without calling next;
-//     otherwise it calls next.
+//     is not 3, it responds with [ResultProtocolError]; if the authentication
+//     choice is unknown, it responds with [ResultAuthMethodNotSupported].
+//     Otherwise it calls next.
 //   - StartTLS ([ExtendedRequest] with [OIDStartTLS]) is handled without
 //     calling next, upgrading the session using [Server.TLSConfig] when
 //     configured with certificates and no TLS layer or in-flight requests are
@@ -60,6 +61,13 @@ func (p protocolHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Me
 			_ = w.WriteResponse(&BindResponse{
 				Code:              ResultProtocolError,
 				DiagnosticMessage: "unsupported LDAP version",
+			})
+			return
+		}
+		if op.Authentication == nil {
+			_ = w.WriteResponse(&BindResponse{
+				Code:              ResultAuthMethodNotSupported,
+				DiagnosticMessage: "unsupported authentication method",
 			})
 			return
 		}

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"codello.dev/asn1/ber"
 	"codello.dev/ldap"
 	"codello.dev/ldap/filter"
 )
@@ -26,6 +27,7 @@ func TestProtocolDefaults_NonRequestDisconnects(t *testing.T) {
 			})
 		},
 		"UnknownOp": func(t *testing.T, raw net.Conn) {
+			t.Helper()
 			// LDAPMessage { messageID 1, [APPLICATION 29] "" } decodes with Op == nil.
 			_, _ = raw.Write(mustHex(t, "30 05 02 01 01 5d 00"))
 		},
@@ -215,6 +217,58 @@ func TestProtocolDefaults_Bind(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("UnknownAuthMethod", func(t *testing.T) {
+		t.Parallel()
+
+		var nextCalled atomic.Bool
+		finalAuthz := make(chan ldap.AuthzID, 1)
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				sess := ldap.SessionFromContext(ctx)
+				switch msg.Op.(type) {
+				case *ldap.BindRequest:
+					if msg.ID == 1 {
+						sess.SetAuthzID(ldap.DNAuthzID("cn=alice"))
+						_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+						return
+					}
+					nextCalled.Store(true)
+				case *ldap.DelRequest:
+					finalAuthz <- sess.AuthzID()
+					_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+				}
+			}),
+		}
+		ln := startServer(t, srv)
+		raw := ln.Dial()
+		defer raw.Close()
+		c := ldap.NewConn(raw)
+
+		roundTrip(t, c, ldap.Message{
+			ID: 1,
+			Op: &ldap.BindRequest{Version: 3, Name: "cn=alice", Authentication: &ldap.SimpleAuth{}},
+		})
+
+		// BindRequest with version 3, empty DN, and unknown auth choice [7] "".
+		if _, err := raw.Write(mustHex(t, "30 0c 02 01 03 60 07 02 01 03 04 00 87 00")); err != nil {
+			t.Fatalf("raw.Write() error = %v", err)
+		}
+		resp := mustRead(t, c)
+		br, ok := resp.Op.(*ldap.BindResponse)
+		if !ok || br.Code != ldap.ResultAuthMethodNotSupported {
+			t.Fatalf("Bind response = %#v, want ResultAuthMethodNotSupported", resp.Op)
+		}
+		if nextCalled.Load() {
+			t.Fatal("next handler called for unknown authentication choice")
+		}
+
+		// Prior identity must be reset to anonymous.
+		roundTrip(t, c, ldap.Message{ID: 4, Op: &ldap.DelRequest{Entry: "cn=x"}})
+		if got := <-finalAuthz; !got.IsAnonymous() {
+			t.Fatalf("AuthzID after rejected Bind = %q, want anonymous", got)
+		}
+	})
 }
 
 func TestProtocolDefaults_StartTLS(t *testing.T) {
@@ -385,6 +439,60 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 		}
 		if logBuf.Len() == 0 {
 			t.Fatal("expected StartTLS handshake failure to be logged to ErrorLog")
+		}
+	})
+
+	t.Run("PipelinedPlaintextRejected", func(t *testing.T) {
+		t.Parallel()
+
+		var delCalled atomic.Bool
+		srv := &ldap.Server{
+			TLSConfig: serverTLS.Clone(),
+			ErrorLog:  slog.New(slog.DiscardHandler),
+			Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				if _, ok := msg.Op.(*ldap.DelRequest); ok {
+					delCalled.Store(true)
+					_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+				}
+			}),
+		}
+		ln := startServer(t, srv)
+		raw := ln.Dial()
+		defer raw.Close()
+		c := ldap.NewConn(raw)
+
+		startTLSBytes, err := ber.Marshal(ldap.Message{
+			ID: 1,
+			Op: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
+		}, ldap.EncodingOptions)
+		if err != nil {
+			t.Fatalf("Marshal(StartTLS) error = %v", err)
+		}
+		delBytes, err := ber.Marshal(ldap.Message{
+			ID: 2,
+			Op: &ldap.DelRequest{Entry: "cn=injected"},
+		}, ldap.EncodingOptions)
+		if err != nil {
+			t.Fatalf("Marshal(Del) error = %v", err)
+		}
+
+		// Pipeline a plaintext DelRequest immediately behind StartTLS without waiting.
+		go func() {
+			_, _ = raw.Write(append(startTLSBytes, delBytes...))
+		}()
+
+		resp := mustRead(t, c)
+		if er, ok := resp.Op.(*ldap.ExtendedResponse); !ok || er.Code != ldap.ResultSuccess {
+			t.Fatalf("StartTLS response = %#v, want ResultSuccess", resp.Op)
+		}
+		if _, err := c.ReadMessage(); err != io.EOF {
+			t.Fatalf("ReadMessage after pipelined plaintext = %v, want io.EOF", err)
+		}
+		if err := srv.Shutdown(t.Context()); err != nil {
+			t.Fatalf("Shutdown() error = %v", err)
+		}
+		if delCalled.Load() {
+			t.Fatal("pipelined plaintext DelRequest reached handler")
 		}
 	})
 }

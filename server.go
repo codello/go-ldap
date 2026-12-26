@@ -176,7 +176,7 @@ func (s *Server) ListenAndServe() error {
 		return ErrServerClosed
 	}
 	addr := cmp.Or(s.Addr, ":389")
-	ln, err := net.Listen("tcp", addr)
+	ln, err := net.Listen("tcp", addr) //nolint:noctx // ListenAndServe mirrors net/http.Server and has no context.
 	if err != nil {
 		return err
 	}
@@ -195,7 +195,7 @@ func (s *Server) ListenAndServeTLS(certFile, keyFile string) error {
 		return ErrServerClosed
 	}
 	addr := cmp.Or(s.Addr, ":636")
-	ln, err := net.Listen("tcp", addr)
+	ln, err := net.Listen("tcp", addr) //nolint:noctx // ListenAndServeTLS mirrors net/http.Server and has no context.
 	if err != nil {
 		return err
 	}
@@ -535,7 +535,7 @@ type Session struct {
 	server     *Server
 	localAddr  net.Addr
 	remoteAddr net.Addr
-	ctx        context.Context
+	ctx        context.Context //nolint:containedctx // Session owns a lifecycle context derived from BaseContext.
 	cancel     context.CancelCauseFunc
 
 	// Lock ordering: writeMu must be acquired before mu when both are held.
@@ -547,7 +547,7 @@ type Session struct {
 	state         sessionState
 	phase         readPhase
 	tlsState      *tls.ConnectionState
-	hsCancel      context.CancelFunc
+	hsCancel      context.CancelCauseFunc
 	peek          *peekConn // swapped only under both writeMu and mu
 	authzID       AuthzID
 	inflight      map[MessageID]*inflightRequest
@@ -584,21 +584,24 @@ func (s *Session) tlsHandshake(c net.Conn, abortOnDrain bool) (*tls.ConnectionSt
 			return &st, nil
 		}
 	}
-	hc, ok := c.(interface{ HandshakeContext(context.Context) error })
+	hc, ok := c.(interface {
+		HandshakeContext(ctx context.Context) error
+	})
 	if !ok {
-		return nil, nil
+		return nil, nil //nolint:nilnil // Non-TLS connections have no TLS connection state.
 	}
 
-	var (
-		hsCtx    context.Context
-		hsCancel context.CancelFunc
-	)
-	if rt := s.server.sessionLimits(s).ReadTimeout; rt > 0 {
-		hsCtx, hsCancel = context.WithTimeout(s.ctx, rt)
-	} else {
-		hsCtx, hsCancel = context.WithCancel(s.ctx)
+	hsCtx := s.ctx
+	var hsCancel context.CancelCauseFunc
+	if abortOnDrain {
+		hsCtx, hsCancel = context.WithCancelCause(hsCtx)
+		defer hsCancel(nil)
 	}
-	defer hsCancel()
+	if rt := s.server.sessionLimits(s).ReadTimeout; rt > 0 {
+		var timeoutCancel context.CancelFunc
+		hsCtx, timeoutCancel = context.WithTimeout(hsCtx, rt)
+		defer timeoutCancel()
+	}
 
 	if abortOnDrain {
 		s.mu.Lock()
@@ -615,13 +618,12 @@ func (s *Session) tlsHandshake(c net.Conn, abortOnDrain bool) (*tls.ConnectionSt
 	if abortOnDrain {
 		s.mu.Lock()
 		s.hsCancel = nil
-		draining := s.state == sessionDraining
 		s.mu.Unlock()
-		if err != nil && draining {
-			return nil, errSessionDraining
-		}
 	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			err = cmp.Or(context.Cause(hsCtx), err)
+		}
 		return nil, err
 	}
 	if hasCS {
@@ -629,7 +631,7 @@ func (s *Session) tlsHandshake(c net.Conn, abortOnDrain bool) (*tls.ConnectionSt
 			return &st, nil
 		}
 	}
-	return nil, nil
+	return nil, nil //nolint:nilnil // Connections without TLS state have no TLS connection state.
 }
 
 // serve runs the full lifecycle of the session. It's intended to be run as a
@@ -894,7 +896,7 @@ func (s *Session) armIdleDeadline() {
 // current message has been fully read. Any pending TLS handshake is aborted.
 func (s *Session) beginShutdown() {
 	s.mu.Lock()
-	var hsCancel context.CancelFunc
+	var hsCancel context.CancelCauseFunc
 	if s.state == sessionOpen {
 		s.state = sessionDraining
 		if s.phase == phaseWaiting {
@@ -905,7 +907,7 @@ func (s *Session) beginShutdown() {
 	}
 	s.mu.Unlock()
 	if hsCancel != nil {
-		hsCancel()
+		hsCancel(errSessionDraining)
 	}
 }
 

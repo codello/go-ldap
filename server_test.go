@@ -293,6 +293,7 @@ func TestServer_TLS(t *testing.T) {
 
 	modes := map[string]func(t *testing.T, srv *ldap.Server) *ldap.Conn{
 		"ServeTLS": func(t *testing.T, srv *ldap.Server) *ldap.Conn {
+			t.Helper()
 			srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
 			ln := newPipeListener()
 			serveBackground(t, srv, func() { _ = srv.ServeTLS(ln, "", "") })
@@ -305,6 +306,7 @@ func TestServer_TLS(t *testing.T) {
 			return c
 		},
 		"WrappedTLSConn": func(t *testing.T, srv *ldap.Server) *ldap.Conn {
+			t.Helper()
 			base := newPipeListener()
 			serverCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
 			wln := &wrappedListener{
@@ -327,6 +329,7 @@ func TestServer_TLS(t *testing.T) {
 			return c
 		},
 		"PreHandshakenWithoutHandshakeContext": func(t *testing.T, srv *ldap.Server) *ldap.Conn {
+			t.Helper()
 			base := newPipeListener()
 			wln := &wrappedListener{
 				Listener: base,
@@ -1012,7 +1015,7 @@ func TestSession_WaitInFlight(t *testing.T) {
 						<-releaseSearch
 					case *ldap.BindRequest:
 						sessCh <- sess
-						waitErrCh <- sess.WaitInFlight(t.Context())
+						waitErrCh <- sess.WaitInFlight(t.Context()) //nolint:contextcheck // Use t.Context so session close unblocks WaitInFlight rather than request cancellation.
 					}
 				}),
 			}
@@ -1144,7 +1147,7 @@ func TestSession_Upgrade(t *testing.T) {
 			wantErr: sentinel,
 		},
 		"NilConnReturned": {
-			fn: func(net.Conn) (net.Conn, error) { return nil, nil },
+			fn: func(net.Conn) (net.Conn, error) { return nil, nil }, //nolint:nilnil // Tests Upgrade rejecting (nil, nil).
 		},
 	}
 	for name, tc := range failCases {
@@ -1323,6 +1326,7 @@ func TestSession_ProtocolErrors(t *testing.T) {
 
 	tests := map[string]func(t *testing.T, raw net.Conn){
 		"MalformedBER": func(t *testing.T, raw net.Conn) {
+			t.Helper()
 			_, _ = raw.Write(mustHex(t, "04 03 66 6f 6f"))
 		},
 		"ZeroMessageID": func(_ *testing.T, raw net.Conn) {

@@ -30,6 +30,7 @@ func TestParseAuthzID(t *testing.T) {
 	}
 	for name, tc := range valid {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			got, err := ldap.ParseAuthzID(tc.in)
 			if err != nil {
 				t.Fatalf("ParseAuthzID(%q) unexpected error: %v", tc.in, err)
@@ -50,6 +51,7 @@ func TestParseAuthzID(t *testing.T) {
 	}
 	for name, in := range invalid {
 		t.Run("Invalid/"+name, func(t *testing.T) {
+			t.Parallel()
 			if got, err := ldap.ParseAuthzID(in); err == nil {
 				t.Errorf("ParseAuthzID(%q) = %q, want error", in, got)
 			}
@@ -116,6 +118,7 @@ func TestAuthzID(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			if got := tc.id.String(); got != tc.wantStr {
 				t.Errorf("String() = %q, want %q", got, tc.wantStr)
 			}
@@ -151,6 +154,7 @@ func TestAuthzID_TextMarshaling(t *testing.T) {
 	}
 	for name, want := range tests {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			data, err := want.MarshalText()
 			if err != nil {
 				t.Fatalf("MarshalText() error: %v", err)
@@ -178,6 +182,7 @@ func TestAuthzID_TextMarshaling(t *testing.T) {
 	}
 
 	t.Run("UnmarshalErrorPreservesReceiver", func(t *testing.T) {
+		t.Parallel()
 		id := ldap.UserAuthzID("alice")
 		if err := id.UnmarshalText([]byte("no-colon")); err == nil {
 			t.Fatal("UnmarshalText(invalid) = nil, want error")
