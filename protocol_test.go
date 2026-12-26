@@ -545,14 +545,7 @@ func TestProtocolDefaults_DisableAndReorder(t *testing.T) {
 func TestProtocolDefaults_NilNext(t *testing.T) {
 	t.Parallel()
 
-	srv := &ldap.Server{
-		DisableProtocolDefaults: true,
-		Handler:                 ldap.ProtocolDefaults(nil),
-	}
-	c := dialServer(t, startServer(t, srv))
-
-	resp := roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}})
-	if dr, ok := resp.Op.(*ldap.DelResponse); !ok || dr.Code != ldap.ResultUnwillingToPerform {
-		t.Fatalf("response = %#v, want ResultUnwillingToPerform", resp.Op)
-	}
+	assertPanics(t, func() {
+		ldap.ProtocolDefaults(nil)
+	})
 }

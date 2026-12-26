@@ -76,7 +76,7 @@ func TestServer_DefaultHandler(t *testing.T) {
 
 	t.Run("UnbindClosesSession", func(t *testing.T) {
 		t.Parallel()
-		c := dialServer(t, startServer(t, &ldap.Server{DisableProtocolDefaults: true}))
+		c := dialServer(t, startServer(t, &ldap.Server{}))
 
 		mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.UnbindRequest{}})
 		if _, err := c.ReadMessage(); err != io.EOF {

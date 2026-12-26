@@ -31,6 +31,26 @@ func (e *DecodeError) Unwrap() error {
 	return e.Err
 }
 
+// EncodeError reports an LDAP message that failed encoding in
+// [Conn.WriteMessage]. Transport errors from the underlying connection are not
+// wrapped in EncodeError.
+type EncodeError struct {
+	Err error
+}
+
+// Error implements the [error] interface.
+func (e *EncodeError) Error() string {
+	if e.Err == nil {
+		return "ldap: encode error"
+	}
+	return "ldap: encode error: " + e.Err.Error()
+}
+
+// Unwrap returns the underlying encode error.
+func (e *EncodeError) Unwrap() error {
+	return e.Err
+}
+
 // Conn reads and writes LDAP [Message] values over a [net.Conn].
 // It enforces the BER profile of RFC 4511, section 5.1 (see [EncodingOptions]).
 //
@@ -125,9 +145,19 @@ func (c *Conn) ReadMessage() (Message, error) {
 }
 
 // WriteMessage encodes and writes msg to c. If encoding fails before writing
-// starts, no bytes are written to the underlying connection.
+// starts, it returns an [*EncodeError] and writes no bytes to the underlying
+// connection. Other errors come from the underlying connection.
 func (c *Conn) WriteMessage(msg Message) error {
-	return ber.MarshalWrite(c.conn, msg, EncodingOptions)
+	err := ber.MarshalWrite(c.conn, msg, EncodingOptions)
+	if err == nil {
+		return nil
+	}
+	_, berEncode := errors.AsType[*ber.EncodeError](err)
+	_, tlvSyntax := errors.AsType[*tlv.SyntaxError](err)
+	if berEncode || tlvSyntax {
+		return &EncodeError{Err: err}
+	}
+	return err
 }
 
 // Close closes the underlying network connection.

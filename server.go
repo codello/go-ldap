@@ -62,6 +62,34 @@ type ResponseWriter interface {
 	WriteResponse(resp Response, controls ...Control) error
 }
 
+// WriteResult writes the [Response] for op carrying res and optional controls
+// to w. If op is not a [Request] that expects a response, WriteResult writes
+// nothing and returns nil.
+func WriteResult(w ResponseWriter, op Operation, res Result, controls ...Control) error {
+	var resp Response
+	switch op.(type) {
+	case *BindRequest:
+		resp = &BindResponse{Result: res}
+	case *SearchRequest:
+		resp = &SearchResultDone{Result: res}
+	case *ModifyRequest:
+		resp = &ModifyResponse{Result: res}
+	case *AddRequest:
+		resp = &AddResponse{Result: res}
+	case *DelRequest:
+		resp = &DelResponse{Result: res}
+	case *ModifyDNRequest:
+		resp = &ModifyDNResponse{Result: res}
+	case *CompareRequest:
+		resp = &CompareResponse{Result: res}
+	case *ExtendedRequest:
+		resp = &ExtendedResponse{Result: res}
+	default:
+		return nil
+	}
+	return w.WriteResponse(resp, controls...)
+}
+
 type contextKey int
 
 const (
@@ -104,9 +132,7 @@ type Server struct {
 	Addr string
 
 	// Handler handles incoming LDAP messages.
-	// If nil, a default handler responds with [ResultUnwillingToPerform] to
-	// requests that expect a response, responds with [ResultProtocolError] to
-	// extended requests, and closes the session on [UnbindRequest].
+	// If it is nil, an empty [*ServeMux] is used.
 	Handler Handler
 
 	// DisableProtocolDefaults disables the automatic [ProtocolDefaults]
@@ -747,7 +773,7 @@ func (s *Session) invokeHandler(ctx context.Context, req *inflightRequest, msg M
 
 	h := s.server.Handler
 	if h == nil {
-		h = defaultHandler{}
+		h = &emptyMux
 	}
 	if s.server.DisableProtocolDefaults {
 		h.ServeLDAP(ctx, req, msg)

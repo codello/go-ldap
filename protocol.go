@@ -24,11 +24,10 @@ import (
 //     configured with certificates and no TLS layer or in-flight requests are
 //     active.
 //
-// If next is nil, unhandled requests receive [ResultUnwillingToPerform]
-// ([ResultProtocolError] for extended requests).
+// ProtocolDefaults panics if next is nil.
 func ProtocolDefaults(next Handler) Handler {
 	if next == nil {
-		next = defaultHandler{}
+		panic("ldap: nil handler")
 	}
 	return protocolHandler{next: next}
 }

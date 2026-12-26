@@ -516,3 +516,53 @@ func TestConn_Upgrade(t *testing.T) {
 		assertPanics(t, func() { _ = c.Upgrade(nil) })
 	})
 }
+
+func TestConn_WriteMessageEncodeError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ValidationError", func(t *testing.T) {
+		t.Parallel()
+
+		cNet, sNet := net.Pipe()
+		client := ldap.NewConn(cNet)
+		server := ldap.NewConn(sNet)
+		defer client.Close()
+		defer server.Close()
+
+		// Non-nil empty Referral violates SIZE (1..MAX).
+		err := client.WriteMessage(ldap.Message{
+			ID: 1,
+			Op: &ldap.BindResponse{Code: ldap.ResultReferral, Referral: []ldap.URI{}},
+		})
+		if _, ok := errors.AsType[*ldap.EncodeError](err); !ok {
+			t.Fatalf("WriteMessage() error = %T (%v), want *ldap.EncodeError", err, err)
+		}
+		if _, ok := errors.AsType[*ber.EncodeError](err); !ok {
+			t.Fatalf("EncodeError does not unwrap to *ber.EncodeError: %v", err)
+		}
+
+		// No bytes were written, so a subsequent valid message succeeds cleanly.
+		want := ldap.Message{ID: 2, Op: &ldap.UnbindRequest{}}
+		go func() { _ = client.WriteMessage(want) }()
+		if got := mustRead(t, server); !reflect.DeepEqual(got, want) {
+			t.Fatalf("ReadMessage() after EncodeError = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("TransportErrorNotWrapped", func(t *testing.T) {
+		t.Parallel()
+
+		cNet, sNet := net.Pipe()
+		client := ldap.NewConn(cNet)
+		_ = sNet.Close()
+		defer client.Close()
+
+		err := client.WriteMessage(ldap.Message{ID: 1, Op: &ldap.UnbindRequest{}})
+		if err == nil {
+			t.Fatal("WriteMessage() on closed pipe = nil, want error")
+		}
+		if _, ok := errors.AsType[*ldap.EncodeError](err); ok {
+			t.Fatalf("transport error wrapped in *ldap.EncodeError: %v", err)
+		}
+	})
+}
