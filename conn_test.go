@@ -21,7 +21,7 @@ func TestConn_RoundTripAndEOF(t *testing.T) {
 	clientNet, serverNet := net.Pipe()
 	client := ldap.NewConn(clientNet)
 	server := ldap.NewConn(serverNet)
-	defer func() { _ = server.Close() }()
+	defer server.Close()
 
 	want := []ldap.Message{
 		{
@@ -83,7 +83,8 @@ func TestConn_FullDuplexConcurrent(t *testing.T) {
 	aNet, bNet := net.Pipe()
 	a := ldap.NewConn(aNet)
 	b := ldap.NewConn(bNet)
-	defer func() { _ = a.Close(); _ = b.Close() }()
+	defer a.Close()
+	defer b.Close()
 
 	const count = 20
 	errCh := make(chan error, 2)
@@ -164,7 +165,8 @@ func TestConn_MaxMessageSize(t *testing.T) {
 
 			cNet, sNet := net.Pipe()
 			c, s := ldap.NewConn(cNet), ldap.NewConn(sNet)
-			defer func() { _ = c.Close(); _ = s.Close() }()
+			defer c.Close()
+			defer s.Close()
 			s.MaxMessageSize = tc.limit
 
 			go func() { _ = c.WriteMessage(msg) }()
@@ -189,7 +191,8 @@ func TestConn_MaxMessageSize(t *testing.T) {
 
 		cNet, sNet := net.Pipe()
 		s := ldap.NewConn(sNet)
-		defer func() { _ = cNet.Close(); _ = s.Close() }()
+		defer cNet.Close()
+		defer s.Close()
 		s.MaxMessageSize = 1024
 
 		// Send only the outer TLV header claiming 100 MiB and keep the pipe open.
@@ -208,7 +211,8 @@ func TestConn_MaxMessageSize(t *testing.T) {
 
 		cNet, sNet := net.Pipe()
 		c, s := ldap.NewConn(cNet), ldap.NewConn(sNet)
-		defer func() { _ = c.Close(); _ = s.Close() }()
+		defer c.Close()
+		defer s.Close()
 
 		small := ldap.Message{ID: 1, Op: &ldap.UnbindRequest{}}
 		large := ldap.Message{
@@ -262,7 +266,8 @@ func TestConn_ReadErrors(t *testing.T) {
 
 			cNet, sNet := net.Pipe()
 			s := ldap.NewConn(sNet)
-			defer func() { _ = cNet.Close(); _ = s.Close() }()
+			defer cNet.Close()
+			defer s.Close()
 			s.MaxMessageSize = 1024
 
 			go func() {
@@ -285,7 +290,7 @@ func TestConn_ReadErrors(t *testing.T) {
 
 		cNet, sNet := net.Pipe()
 		s := ldap.NewConn(sNet)
-		defer func() { _ = s.Close() }()
+		defer s.Close()
 
 		go func() {
 			_, _ = cNet.Write(mustHex(t, "30 0c 02 01 01"))
@@ -303,7 +308,8 @@ func TestConn_ReadErrors(t *testing.T) {
 
 		cNet, sNet := net.Pipe()
 		s := ldap.NewConn(sNet)
-		defer func() { _ = cNet.Close(); _ = s.Close() }()
+		defer cNet.Close()
+		defer s.Close()
 
 		if err := s.NetConn().SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
 			t.Fatalf("SetReadDeadline() error = %v", err)
@@ -324,7 +330,8 @@ func TestConn_WriteInvalidWritesNothing(t *testing.T) {
 
 	cNet, sNet := net.Pipe()
 	c := ldap.NewConn(cNet)
-	defer func() { _ = c.Close(); _ = sNet.Close() }()
+	defer c.Close()
+	defer sNet.Close()
 
 	if err := c.WriteMessage(ldap.Message{ID: 1}); err == nil {
 		t.Fatal("WriteMessage() with nil Op succeeded, want error")
@@ -343,7 +350,8 @@ func TestConn_ReadMessageDoesNotReadAhead(t *testing.T) {
 
 	cNet, sNet := net.Pipe()
 	server := ldap.NewConn(sNet)
-	defer func() { _ = cNet.Close(); _ = server.Close() }()
+	defer cNet.Close()
+	defer server.Close()
 
 	msg, err := ber.Marshal(ldap.Message{ID: 1, Op: &ldap.UnbindRequest{}}, ldap.EncodingOptions)
 	if err != nil {
@@ -381,7 +389,8 @@ func TestConn_Upgrade(t *testing.T) {
 		client := ldap.NewConn(cNet)
 		server := ldap.NewConn(sNet)
 		server.MaxMessageSize = 4096
-		defer func() { _ = client.Close(); _ = server.Close() }()
+		defer client.Close()
+		defer server.Close()
 
 		startTLSReq := ldap.Message{ID: 1, Op: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS}}
 		startTLSResp := ldap.Message{ID: 1, Op: &ldap.ExtendedResponse{Code: ldap.ResultSuccess}}
@@ -480,7 +489,8 @@ func TestConn_Upgrade(t *testing.T) {
 				t.Parallel()
 				cNet, sNet := net.Pipe()
 				c := ldap.NewConn(cNet)
-				defer func() { _ = c.Close(); _ = sNet.Close() }()
+				defer c.Close()
+				defer sNet.Close()
 
 				err := c.Upgrade(tc.fn)
 				if err == nil {
@@ -500,7 +510,8 @@ func TestConn_Upgrade(t *testing.T) {
 		t.Parallel()
 		cNet, sNet := net.Pipe()
 		c := ldap.NewConn(cNet)
-		defer func() { _ = c.Close(); _ = sNet.Close() }()
+		defer c.Close()
+		defer sNet.Close()
 
 		assertPanics(t, func() { _ = c.Upgrade(nil) })
 	})

@@ -1,6 +1,9 @@
 package ldap
 
-import "time"
+import (
+	"cmp"
+	"time"
+)
 
 // Default limit values used by [DefaultLimits].
 const (
@@ -69,17 +72,9 @@ func (s *Server) sessionLimits(sess *Session) Limits {
 		return l
 	}
 	def := DefaultLimits(sess)
-	if l.MaxMessageSize == 0 {
-		l.MaxMessageSize = def.MaxMessageSize
-	}
-	if l.MaxPending == 0 {
-		l.MaxPending = def.MaxPending
-	}
-	if l.ReadTimeout == 0 {
-		l.ReadTimeout = def.ReadTimeout
-	}
-	if l.WriteTimeout == 0 {
-		l.WriteTimeout = def.WriteTimeout
-	}
+	l.MaxMessageSize = cmp.Or(l.MaxMessageSize, def.MaxMessageSize)
+	l.MaxPending = cmp.Or(l.MaxPending, def.MaxPending)
+	l.ReadTimeout = cmp.Or(l.ReadTimeout, def.ReadTimeout)
+	l.WriteTimeout = cmp.Or(l.WriteTimeout, def.WriteTimeout)
 	return l
 }

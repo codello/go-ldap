@@ -424,7 +424,7 @@ func TestServer_ServeTLS(t *testing.T) {
 			t.Fatalf("client HandshakeContext() error = %v", err)
 		}
 		c := ldap.NewConn(tlsClient)
-		defer func() { _ = c.Close() }()
+		defer c.Close()
 
 		if !<-sessCtxTLS {
 			t.Fatal("TLSConnectionState was false in SessionContext")
@@ -464,7 +464,7 @@ func TestServer_ServeTLS(t *testing.T) {
 		})
 
 		raw := ln.Dial()
-		defer func() { _ = raw.Close() }()
+		defer raw.Close()
 
 		var buf [1]byte
 		if _, err := raw.Read(buf[:]); err != io.EOF {
@@ -484,7 +484,7 @@ func TestServer_ServeTLS(t *testing.T) {
 		go func() { serveErr <- srv.ServeTLS(ln, "", "") }()
 
 		raw := ln.Dial()
-		defer func() { _ = raw.Close() }()
+		defer raw.Close()
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -539,7 +539,7 @@ func TestServer_ServeTLS(t *testing.T) {
 			t.Fatalf("client HandshakeContext() error = %v", err)
 		}
 		c := ldap.NewConn(tlsClient)
-		defer func() { _ = c.Close() }()
+		defer c.Close()
 
 		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
 			t.Fatalf("WriteMessage() error = %v", err)
@@ -551,6 +551,59 @@ func TestServer_ServeTLS(t *testing.T) {
 			t.Fatal("TLSConnectionState was false for wrapped TLS conn")
 		}
 	})
+
+	t.Run("PreHandshakenConnWithoutHandshakeContext", func(t *testing.T) {
+		t.Parallel()
+
+		tlsActive := make(chan bool, 1)
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
+				_, ok := ldap.SessionFromContext(ctx).TLSConnectionState()
+				tlsActive <- ok
+				_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+			}),
+		}
+
+		base := newPipeListener()
+		wln := &wrappedListener{
+			Listener: base,
+			accept: func() (net.Conn, error) {
+				nc, err := base.Accept()
+				if err != nil {
+					return nil, err
+				}
+				return preHandshakenTLSConn{Conn: nc}, nil
+			},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = srv.Serve(wln)
+		}()
+		t.Cleanup(func() {
+			_ = srv.Close()
+			<-done
+		})
+
+		c := dialServer(t, base)
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
+			t.Fatalf("WriteMessage() error = %v", err)
+		}
+		if _, err := c.ReadMessage(); err != nil {
+			t.Fatalf("ReadMessage() error = %v", err)
+		}
+		if !<-tlsActive {
+			t.Fatal("TLSConnectionState was false for pre-handshaken conn")
+		}
+	})
+}
+
+type preHandshakenTLSConn struct {
+	net.Conn
+}
+
+func (preHandshakenTLSConn) ConnectionState() tls.ConnectionState {
+	return tls.ConnectionState{HandshakeComplete: true}
 }
 
 type wrappedListener struct {

@@ -20,7 +20,8 @@ import (
 //     otherwise it calls next.
 //   - StartTLS ([ExtendedRequest] with [OIDStartTLS]) is handled without
 //     calling next, upgrading the session using [Server.TLSConfig] when
-//     configured and no TLS layer or in-flight requests are active.
+//     configured with certificates and no TLS layer or in-flight requests are
+//     active.
 //
 // If next is nil, unhandled requests receive [ResultUnwillingToPerform]
 // ([ResultProtocolError] for extended requests).
@@ -47,11 +48,11 @@ func (p protocolHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Me
 		sess.Abandon(op.MessageID)
 		p.next.ServeLDAP(ctx, w, msg)
 	case *UnbindRequest:
-		defer func() { _ = sess.Close() }()
+		defer sess.Close()
 		p.next.ServeLDAP(ctx, w, msg)
 	case *BindRequest:
 		sess.AbandonAll()
-		if err := sess.Wait(ctx); err != nil {
+		if err := sess.WaitInFlight(ctx); err != nil {
 			return
 		}
 		sess.SetAuthzID(AuthzID{})
@@ -85,7 +86,7 @@ func handleStartTLS(ctx context.Context, w ResponseWriter, sess *Session, req *E
 		return
 	}
 	srv := ServerFromContext(ctx)
-	if srv == nil || srv.TLSConfig == nil {
+	if srv == nil || !tlsConfigHasCert(srv.TLSConfig) {
 		_ = w.WriteResponse(&ExtendedResponse{
 			Code:              ResultProtocolError,
 			DiagnosticMessage: "StartTLS not supported",
@@ -117,19 +118,9 @@ func handleStartTLS(ctx context.Context, w ResponseWriter, sess *Session, req *E
 	}
 
 	if err := sess.Upgrade(func(nc net.Conn) (net.Conn, error) {
-		hsCtx := ctx
-		if rt := srv.sessionLimits(sess).ReadTimeout; rt > 0 {
-			var hsCancel context.CancelFunc
-			hsCtx, hsCancel = context.WithTimeout(ctx, rt)
-			defer hsCancel()
-		}
-		tc := tls.Server(nc, srv.TLSConfig)
-		if err := tc.HandshakeContext(hsCtx); err != nil {
-			return nil, err
-		}
-		return tc, nil
+		return tls.Server(nc, srv.TLSConfig), nil
 	}); err != nil {
-		srv.logger().Error("ldap: StartTLS handshake failed",
+		srv.logger().ErrorContext(ctx, "ldap: StartTLS handshake failed",
 			"remote", sess.RemoteAddr(),
 			"err", err,
 		)

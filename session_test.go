@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,8 +274,8 @@ func TestSession_AbandonAndWait(t *testing.T) {
 					}
 				case *ldap.BindRequest:
 					if msg.ID == 1 {
-						// Wait returns nil immediately when no async requests are in flight.
-						waitErrCh <- sess.Wait(ctx)
+						// WaitInFlight returns nil immediately when no async requests are in flight.
+						waitErrCh <- sess.WaitInFlight(ctx)
 						_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 						return
 					}
@@ -282,12 +283,12 @@ func TestSession_AbandonAndWait(t *testing.T) {
 
 					shortCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 					defer cancel()
-					if err := sess.Wait(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
-						t.Errorf("Wait(shortCtx) = %v, want DeadlineExceeded", err)
+					if err := sess.WaitInFlight(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("WaitInFlight(shortCtx) = %v, want DeadlineExceeded", err)
 					}
 
 					sess.AbandonAll()
-					waitErrCh <- sess.Wait(ctx)
+					waitErrCh <- sess.WaitInFlight(ctx)
 					inFlightCh <- sess.InFlight()
 					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 				}
@@ -357,7 +358,7 @@ func TestSession_AbandonAndWait(t *testing.T) {
 						time.Sleep(15 * time.Millisecond)
 						_ = sess.Close()
 					}()
-					waitErrCh <- sess.Wait(context.Background())
+					waitErrCh <- sess.WaitInFlight(context.Background())
 				}
 			}),
 		}
@@ -380,7 +381,30 @@ func TestSession_AbandonAndWait(t *testing.T) {
 		}
 
 		if err := <-waitErrCh; !errors.Is(err, ldap.ErrSessionClosed) {
-			t.Fatalf("Wait() on closed session = %v, want ErrSessionClosed", err)
+			t.Fatalf("WaitInFlight() on closed session = %v, want ErrSessionClosed", err)
+		}
+	})
+
+	t.Run("WaitInFlightNonSynchronousRejected", func(t *testing.T) {
+		t.Parallel()
+
+		waitErrCh := make(chan error, 1)
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
+				waitErrCh <- ldap.SessionFromContext(ctx).WaitInFlight(ctx)
+				_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
+			t.Fatalf("WriteMessage() error = %v", err)
+		}
+		if _, err := c.ReadMessage(); err != nil {
+			t.Fatalf("ReadMessage() error = %v", err)
+		}
+		if err := <-waitErrCh; err == nil {
+			t.Fatal("non-synchronous WaitInFlight error = nil, want error")
 		}
 	})
 }
@@ -429,15 +453,15 @@ func TestSession_Upgrade(t *testing.T) {
 		}
 		c := dialServer(t, startServer(t, srv))
 
-		// Upgrade outside a synchronous request fails with ErrNotSynchronous.
+		// Upgrade outside a synchronous request fails.
 		if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=before"}}); err != nil {
 			t.Fatalf("WriteMessage(1) error = %v", err)
 		}
 		if _, err := c.ReadMessage(); err != nil {
 			t.Fatalf("ReadMessage(1) error = %v", err)
 		}
-		if err := <-nonSyncErrCh; !errors.Is(err, ldap.ErrNotSynchronous) {
-			t.Fatalf("non-synchronous Upgrade error = %v, want ErrNotSynchronous", err)
+		if err := <-nonSyncErrCh; err == nil {
+			t.Fatal("non-synchronous Upgrade error = nil, want error")
 		}
 		if <-tlsActiveCh {
 			t.Fatal("TLS should be false before StartTLS")
@@ -464,8 +488,8 @@ func TestSession_Upgrade(t *testing.T) {
 		if _, err := c.ReadMessage(); err != nil {
 			t.Fatalf("ReadMessage(3) error = %v", err)
 		}
-		if err := <-nonSyncErrCh; !errors.Is(err, ldap.ErrNotSynchronous) {
-			t.Fatalf("post-TLS non-synchronous Upgrade error = %v, want ErrNotSynchronous", err)
+		if err := <-nonSyncErrCh; err == nil {
+			t.Fatal("post-TLS non-synchronous Upgrade error = nil, want error")
 		}
 		if !<-tlsActiveCh {
 			t.Fatal("TLSConnectionState should be active after StartTLS")
@@ -577,9 +601,9 @@ func TestSession_NotifyDisconnectClose(t *testing.T) {
 				if err := sess.Disconnect(ldap.ResultUnavailable, "maintenance"); err != nil {
 					t.Errorf("Disconnect() error = %v", err)
 				}
-				// Repeat Disconnect and Close are idempotent no-ops returning nil.
-				if err := sess.Disconnect(ldap.ResultUnavailable, "again"); err != nil {
-					t.Errorf("second Disconnect() error = %v", err)
+				// Repeat Disconnect returns ErrSessionClosed; Close is an idempotent no-op.
+				if err := sess.Disconnect(ldap.ResultUnavailable, "again"); !errors.Is(err, ldap.ErrSessionClosed) {
+					t.Errorf("second Disconnect() error = %v, want ErrSessionClosed", err)
 				}
 				if err := sess.Close(); err != nil {
 					t.Errorf("Close() after Disconnect error = %v", err)
@@ -637,7 +661,7 @@ func TestSession_ProtocolErrors(t *testing.T) {
 			t.Parallel()
 			ln := startServer(t, &ldap.Server{})
 			raw := ln.Dial()
-			defer func() { _ = raw.Close() }()
+			defer raw.Close()
 
 			go send(t, raw)
 			assertDisconnectNotice(t, ldap.NewConn(raw), ldap.ResultProtocolError)
@@ -724,6 +748,58 @@ func TestSession_MaxMessageSize(t *testing.T) {
 	}
 }
 
+func TestSession_DynamicLimitsAfterAsyncHandler(t *testing.T) {
+	t.Parallel()
+
+	var maxSize atomic.Int64
+	maxSize.Store(32)
+	var idleNs atomic.Int64
+
+	srv := &ldap.Server{
+		SessionLimits: func(*ldap.Session) ldap.Limits {
+			return ldap.Limits{
+				MaxMessageSize: int(maxSize.Load()),
+				IdleTimeout:    time.Duration(idleNs.Load()),
+			}
+		},
+		Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+			switch msg.Op.(type) {
+			case *ldap.ModifyRequest:
+				// Simulate an async config update finishing while the read loop is waiting in Peek.
+				time.Sleep(15 * time.Millisecond)
+				maxSize.Store(4096)
+				_ = w.WriteResponse(&ldap.ModifyResponse{Code: ldap.ResultSuccess})
+			case *ldap.DelRequest:
+				time.Sleep(15 * time.Millisecond)
+				idleNs.Store(int64(40 * time.Millisecond))
+				_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+			}
+		}),
+	}
+	c := dialServer(t, startServer(t, srv))
+
+	if err := c.WriteMessage(ldap.Message{ID: 1, Op: &ldap.ModifyRequest{Object: "cn=config"}}); err != nil {
+		t.Fatalf("WriteMessage(Modify) error = %v", err)
+	}
+	if _, err := c.ReadMessage(); err != nil {
+		t.Fatalf("ReadMessage(Modify) error = %v", err)
+	}
+
+	// Next message immediately uses the raised MaxMessageSize.
+	if err := c.WriteMessage(ldap.Message{
+		ID: 2,
+		Op: &ldap.DelRequest{Entry: "cn=this-dn-exceeds-sixteen-bytes,dc=example,dc=com"},
+	}); err != nil {
+		t.Fatalf("WriteMessage(large Del) error = %v", err)
+	}
+	if _, err := c.ReadMessage(); err != nil {
+		t.Fatalf("ReadMessage(large Del) error = %v", err)
+	}
+
+	// Newly enabled IdleTimeout takes effect once the async Del finishes.
+	assertDisconnectNotice(t, c, ldap.ResultUnavailable)
+}
+
 func TestSession_MaxPending(t *testing.T) {
 	t.Parallel()
 
@@ -742,8 +818,8 @@ func TestSession_MaxPending(t *testing.T) {
 				<-ctx.Done()
 			case *ldap.AbandonRequest:
 				sess.Abandon(op.MessageID)
-				// Wait ensures the abandoned request finishes before the next message is read.
-				_ = sess.Wait(ctx)
+				// WaitInFlight ensures the abandoned request finishes before the next message is read.
+				_ = sess.WaitInFlight(ctx)
 			}
 		}),
 	}
@@ -853,7 +929,7 @@ func TestSession_ReadTimeout(t *testing.T) {
 	ln := startServer(t, srv)
 
 	raw := ln.Dial()
-	defer func() { _ = raw.Close() }()
+	defer raw.Close()
 
 	// Send only the first few bytes of a message, then stall.
 	go func() {

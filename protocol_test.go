@@ -45,7 +45,7 @@ func TestProtocolDefaults_NonRequestDisconnects(t *testing.T) {
 			}
 			ln := startServer(t, srv)
 			raw := ln.Dial()
-			defer func() { _ = raw.Close() }()
+			defer raw.Close()
 
 			go send(t, raw)
 			assertDisconnectNotice(t, ldap.NewConn(raw), ldap.ResultProtocolError)
@@ -255,46 +255,52 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 	serverTLS := &tls.Config{Certificates: []tls.Certificate{cert}}
 	clientTLS := &tls.Config{InsecureSkipVerify: true}
 
-	t.Run("NotConfigured", func(t *testing.T) {
-		t.Parallel()
+	for name, tlsCfg := range map[string]*tls.Config{
+		"NotConfigured":     nil,
+		"WithoutCertSource": {MinVersion: tls.VersionTLS13},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-		var handlerCalled atomic.Bool
-		srv := &ldap.Server{
-			Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, msg ldap.Message) {
-				if _, ok := msg.Op.(*ldap.ExtendedRequest); ok {
-					handlerCalled.Store(true)
-				}
-				_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
-			}),
-		}
-		c := dialServer(t, startServer(t, srv))
+			var handlerCalled atomic.Bool
+			srv := &ldap.Server{
+				TLSConfig: tlsCfg,
+				Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+					if _, ok := msg.Op.(*ldap.ExtendedRequest); ok {
+						handlerCalled.Store(true)
+					}
+					_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+				}),
+			}
+			c := dialServer(t, startServer(t, srv))
 
-		if err := c.WriteMessage(ldap.Message{
-			ID: 1,
-			Op: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
-		}); err != nil {
-			t.Fatalf("WriteMessage(StartTLS) error = %v", err)
-		}
-		resp, err := c.ReadMessage()
-		if err != nil {
-			t.Fatalf("ReadMessage(StartTLS) error = %v", err)
-		}
-		er, ok := resp.Op.(*ldap.ExtendedResponse)
-		if !ok || er.Code != ldap.ResultProtocolError || er.Name != "" {
-			t.Fatalf("StartTLS response = %#v, want ResultProtocolError with empty Name", resp.Op)
-		}
-		if handlerCalled.Load() {
-			t.Fatal("StartTLS reached inner handler")
-		}
+			if err := c.WriteMessage(ldap.Message{
+				ID: 1,
+				Op: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
+			}); err != nil {
+				t.Fatalf("WriteMessage(StartTLS) error = %v", err)
+			}
+			resp, err := c.ReadMessage()
+			if err != nil {
+				t.Fatalf("ReadMessage(StartTLS) error = %v", err)
+			}
+			er, ok := resp.Op.(*ldap.ExtendedResponse)
+			if !ok || er.Code != ldap.ResultProtocolError || er.Name != "" {
+				t.Fatalf("StartTLS response = %#v, want ResultProtocolError with empty Name", resp.Op)
+			}
+			if handlerCalled.Load() {
+				t.Fatal("StartTLS reached inner handler")
+			}
 
-		// Session remains open after rejected StartTLS.
-		if err := c.WriteMessage(ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
-			t.Fatalf("WriteMessage(Del) error = %v", err)
-		}
-		if _, err := c.ReadMessage(); err != nil {
-			t.Fatalf("ReadMessage(Del) error = %v", err)
-		}
-	})
+			// Session remains open after rejected StartTLS.
+			if err := c.WriteMessage(ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=x"}}); err != nil {
+				t.Fatalf("WriteMessage(Del) error = %v", err)
+			}
+			if _, err := c.ReadMessage(); err != nil {
+				t.Fatalf("ReadMessage(Del) error = %v", err)
+			}
+		})
+	}
 
 	t.Run("RejectsRequestValue", func(t *testing.T) {
 		t.Parallel()

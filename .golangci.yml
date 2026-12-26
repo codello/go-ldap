@@ -7,3 +7,7 @@ linters:
       - text: 'SA4016: .*Class\w* \| 0 always equals'
         linters:
           - staticcheck
+      # Deferred Close calls are best-effort cleanup.
+      - source: '^\s*defer\s+.*\.Close\(\)$'
+        linters:
+          - errcheck
