@@ -71,9 +71,12 @@ func (c *muxContext) writeResult(msg Message, err error) {
 	res := Result{Code: ResultSuccess}
 	if ldapErr, ok := errors.AsType[*Error](err); ok {
 		res = ldapErr.Result
-	} else if errors.Is(err, ErrRequestAbandoned) || errors.Is(err, ErrSessionClosed) {
-		return
 	} else if err != nil {
+		cause := context.Cause(c)
+		if errors.Is(err, ErrRequestAbandoned) || errors.Is(err, ErrSessionClosed) ||
+			errors.Is(cause, ErrRequestAbandoned) || errors.Is(cause, ErrSessionClosed) {
+			return
+		}
 		c.logger().ErrorContext(c, "ldap: handler error",
 			"messageID", msg.ID,
 			"err", err,
@@ -182,7 +185,9 @@ type ServeMux struct {
 }
 
 // HandleBind registers fn to handle [BindRequest] messages. Returning (nil,
-// nil) responds with [ResultSuccess]. HandleBind panics if fn is nil.
+// nil) responds with [ResultSuccess]. On successful authentication, fn must
+// call [Session.SetAuthzID] to update the session identity. HandleBind panics
+// if fn is nil.
 func (m *ServeMux) HandleBind(fn func(ctx context.Context, req *BindRequest) (*BindResponse, error)) {
 	if fn == nil {
 		panic("ldap: nil bind handler")
@@ -278,8 +283,9 @@ func (m *ServeMux) HandleExtended(oid OID, fn func(ctx context.Context, req *Ext
 	m.mu.Unlock()
 }
 
-// HandleUnbind registers fn to handle [UnbindRequest] messages. HandleUnbind
-// panics if fn is nil.
+// HandleUnbind registers fn to handle [UnbindRequest] messages. Unbind
+// requests run synchronously on the session's read loop (see
+// [Server.Synchronous]). HandleUnbind panics if fn is nil.
 func (m *ServeMux) HandleUnbind(fn func(ctx context.Context, req *UnbindRequest)) {
 	if fn == nil {
 		panic("ldap: nil unbind handler")
@@ -289,8 +295,9 @@ func (m *ServeMux) HandleUnbind(fn func(ctx context.Context, req *UnbindRequest)
 	m.mu.Unlock()
 }
 
-// HandleAbandon registers fn to handle [AbandonRequest] messages. HandleAbandon
-// panics if fn is nil.
+// HandleAbandon registers fn to handle [AbandonRequest] messages. Abandon
+// requests run synchronously on the session's read loop, so fn should not
+// block (see [Server.Synchronous]). HandleAbandon panics if fn is nil.
 func (m *ServeMux) HandleAbandon(fn func(ctx context.Context, req *AbandonRequest)) {
 	if fn == nil {
 		panic("ldap: nil abandon handler")

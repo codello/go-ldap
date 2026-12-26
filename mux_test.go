@@ -397,23 +397,58 @@ func TestServeMux_Errors(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 
-				var logBuf bytes.Buffer
 				var mux ldap.ServeMux
 				mux.HandleAdd(func(_ context.Context, _ *ldap.AddRequest) error {
 					return retErr
 				})
 
 				w := &fakeResponseWriter{}
-				// Invoke directly to verify neither write nor ErrorLog occurs.
 				mux.ServeLDAP(t.Context(), w, ldap.Message{ID: 1, Op: &ldap.AddRequest{Entry: "cn=x"}})
 				if len(w.written) != 0 {
 					t.Fatalf("wrote %d responses for %v, want 0", len(w.written), retErr)
 				}
-				if logBuf.Len() != 0 {
-					t.Fatalf("unexpected log output: %q", logBuf.String())
-				}
 			})
 		}
+
+		t.Run("AbandonedCtxErr", func(t *testing.T) {
+			t.Parallel()
+
+			var logBuf bytes.Buffer
+			started := make(chan struct{})
+			returned := make(chan struct{})
+
+			var mux ldap.ServeMux
+			mux.HandleSearch(func(ctx context.Context, _ *ldap.SearchWriter, _ *ldap.SearchRequest) error {
+				close(started)
+				<-ctx.Done()
+				defer close(returned)
+				return ctx.Err()
+			})
+
+			srv := &ldap.Server{
+				Handler:  &mux,
+				ErrorLog: slog.New(slog.NewTextHandler(&logBuf, nil)),
+			}
+			c := dialServer(t, startServer(t, srv))
+
+			mustWrite(t, c, ldap.Message{
+				ID: 1,
+				Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}},
+			})
+			<-started
+			mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.AbandonRequest{MessageID: 1}})
+			<-returned
+
+			// Close the client so the session exits and Shutdown waits for the
+			// abandoned handler goroutine to finish writeResult.
+			_ = c.Close()
+			if err := srv.Shutdown(t.Context()); err != nil {
+				t.Fatalf("Shutdown() error = %v", err)
+			}
+			if logBuf.Len() != 0 {
+				t.Fatalf("ErrorLog = %q, want empty after abandoned Search returned ctx.Err()", logBuf.String())
+			}
+		})
 	})
 
 	t.Run("EncodeErrorLoggedAndFallbackSent", func(t *testing.T) {

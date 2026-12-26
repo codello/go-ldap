@@ -965,7 +965,10 @@ func (s *Session) AuthzID() AuthzID {
 	return s.authzID
 }
 
-// SetAuthzID sets the authorization identity of the session.
+// SetAuthzID sets the authorization identity of the session. Callers should
+// only update the identity during [Server.SessionContext] or synchronous
+// requests (such as [BindRequest]) so concurrent request handlers observe a
+// stable identity.
 func (s *Session) SetAuthzID(id AuthzID) {
 	s.mu.Lock()
 	s.authzID = id
