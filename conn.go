@@ -68,6 +68,10 @@ type Conn struct {
 
 	conn net.Conn
 	dec  tlv.Decoder
+
+	// readMsg and writeMsg are reused to avoid allocations.
+	readMsg  Message
+	writeMsg Message
 }
 
 // NewConn returns a new [Conn] that reads and writes LDAP messages on conn.
@@ -130,7 +134,9 @@ func (c *Conn) ReadMessage() (Message, error) {
 		if c.MaxMessageSize > 0 && h.Length > c.MaxMessageSize {
 			return Message{}, ErrMessageTooLarge
 		}
-		err = ber.UnmarshalDecode(&c.dec, &msg)
+		err = ber.UnmarshalDecode(&c.dec, &c.readMsg)
+		msg = c.readMsg
+		c.readMsg = Message{}
 	}
 	if err == nil {
 		return msg, nil
@@ -148,7 +154,9 @@ func (c *Conn) ReadMessage() (Message, error) {
 // starts, it returns an [*EncodeError] and writes no bytes to the underlying
 // connection. Other errors come from the underlying connection.
 func (c *Conn) WriteMessage(msg Message) error {
-	err := ber.MarshalWrite(c.conn, msg, EncodingOptions)
+	c.writeMsg = msg
+	err := ber.MarshalWrite(c.conn, &c.writeMsg, EncodingOptions)
+	c.writeMsg = Message{}
 	if err == nil {
 		return nil
 	}

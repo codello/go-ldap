@@ -50,21 +50,32 @@ func ParseAuthzID(s string) (AuthzID, error) {
 	if !ok {
 		return AuthzID{}, errors.New("ldap: invalid authzId: missing prefix")
 	}
-	if !isKeystring(p) {
+	valid, lower := isKeystring(p)
+	if !valid {
 		return AuthzID{}, fmt.Errorf("ldap: invalid authzId prefix %q", p)
 	}
 	if !utf8.ValidString(val) {
 		return AuthzID{}, errors.New("ldap: invalid authzId: value is not valid UTF-8")
 	}
 	// TODO Validate DN syntax for AuthzPrefixDN once DN.IsValid is implemented.
-	prefix := strings.ToLower(p)
-	if prefix == AuthzPrefixDN && val == "" {
+	if val == "" && strings.EqualFold(p, AuthzPrefixDN) {
 		return AuthzID{}, nil
 	}
-	if prefix == p {
+	if lower {
 		return AuthzID{raw: s}, nil
 	}
-	return AuthzID{raw: prefix + ":" + val}, nil
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(p) {
+		c := p[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte(':')
+	b.WriteString(val)
+	return AuthzID{raw: b.String()}, nil
 }
 
 // String returns the wire string form of a, or "" for the anonymous identity.
@@ -123,19 +134,24 @@ func (a *AuthzID) UnmarshalText(text []byte) error {
 
 // isKeystring reports whether s matches the keystring production of RFC 4512,
 // section 1.4: an ASCII letter followed by ASCII letters, digits, or hyphens.
-func isKeystring(s string) bool {
+// lower reports whether s contains no uppercase ASCII letters.
+func isKeystring(s string) (valid, lower bool) {
 	if s == "" {
-		return false
+		return false, false
 	}
+	lower = true
 	for i := range len(s) {
 		c := s[i]
-		letter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		if i == 0 && !letter {
-			return false
+		isUpper := c >= 'A' && c <= 'Z'
+		isLower := c >= 'a' && c <= 'z'
+		if i == 0 && !isLower && !isUpper {
+			return false, false
 		}
-		if !letter && (c < '0' || c > '9') && c != '-' {
-			return false
+		if isUpper {
+			lower = false
+		} else if !isLower && (c < '0' || c > '9') && c != '-' {
+			return false, false
 		}
 	}
-	return true
+	return true, lower
 }

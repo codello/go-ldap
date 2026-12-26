@@ -1,9 +1,6 @@
 package ldap
 
-import (
-	"fmt"
-	"strconv"
-)
+import "strconv"
 
 // ResultCode is the status code in an LDAP [Result] (RFC 4511, section 4.1.9).
 type ResultCode int
@@ -24,10 +21,11 @@ type Error struct {
 
 // Error implements the [error] interface.
 func (e *Error) Error() string {
+	code := strconv.Itoa(int(e.Code))
 	if e.DiagnosticMessage != "" {
-		return fmt.Sprintf("ldap: %s (%d): %s", e.Code, e.Code, e.DiagnosticMessage)
+		return "ldap: " + e.Code.String() + " (" + code + "): " + e.DiagnosticMessage
 	}
-	return fmt.Sprintf("ldap: %s (%d)", e.Code, e.Code)
+	return "ldap: " + e.Code.String() + " (" + code + ")"
 }
 
 // Result codes defined in RFC 4511, Appendix B.

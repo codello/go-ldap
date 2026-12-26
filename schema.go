@@ -286,7 +286,7 @@ func (*SimpleAuth) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Value implements [asn1.Valuer].
-func (a *SimpleAuth) ASN1Value() (any, error) { return a.Password, nil }
+func (a *SimpleAuth) ASN1Value() (any, error) { return &a.Password, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (a *SimpleAuth) SetASN1Value(decode func(any) error) error { return decode(&a.Password) }
@@ -445,7 +445,7 @@ func (*SearchResultReference) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Value implements [asn1.Valuer].
-func (r *SearchResultReference) ASN1Value() (any, error) { return r.URIs, nil }
+func (r *SearchResultReference) ASN1Value() (any, error) { return &r.URIs, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (r *SearchResultReference) SetASN1Value(decode func(any) error) error { return decode(&r.URIs) }
@@ -548,7 +548,7 @@ func (*DelRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Value implements [asn1.Valuer].
-func (r *DelRequest) ASN1Value() (any, error) { return r.Entry, nil }
+func (r *DelRequest) ASN1Value() (any, error) { return &r.Entry, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (r *DelRequest) SetASN1Value(decode func(any) error) error { return decode(&r.Entry) }
@@ -621,7 +621,7 @@ func (*AbandonRequest) ASN1Schema() *asn1.Schema {
 }
 
 // ASN1Value implements [asn1.Valuer].
-func (r *AbandonRequest) ASN1Value() (any, error) { return r.MessageID, nil }
+func (r *AbandonRequest) ASN1Value() (any, error) { return &r.MessageID, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (r *AbandonRequest) SetASN1Value(decode func(any) error) error { return decode(&r.MessageID) }

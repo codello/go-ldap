@@ -80,7 +80,7 @@ func (f *Not) ASN1Value() (any, error) { return &f.Filter, nil }
 func (f *Not) SetASN1Value(decode func(any) error) error { return decode(&f.Filter) }
 
 // ASN1Value implements [asn1.Valuer].
-func (f *Present) ASN1Value() (any, error) { return f.Attribute, nil }
+func (f *Present) ASN1Value() (any, error) { return &f.Attribute, nil }
 
 // SetASN1Value implements [asn1.ValueSetter].
 func (f *Present) SetASN1Value(decode func(any) error) error { return decode(&f.Attribute) }
@@ -215,7 +215,17 @@ func (f *Substrings) SetASN1Value(decode func(any) error) error {
 		return err
 	}
 	out := Substrings{Attribute: w.Type}
-	for i, part := range w.Substrings {
+	anyCount := 0
+	for i := range w.Substrings {
+		if w.Substrings[i].Any != nil {
+			anyCount++
+		}
+	}
+	if anyCount > 0 {
+		out.Any = make([][]byte, 0, anyCount)
+	}
+	for i := range w.Substrings {
+		part := &w.Substrings[i]
 		switch {
 		case part.Initial != nil:
 			if i != 0 {

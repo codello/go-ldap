@@ -135,20 +135,28 @@ func WriteIntermediate(ctx context.Context, resp *IntermediateResponse, controls
 // SearchWriter streams [SearchResultEntry] and [SearchResultReference]
 // messages for a [SearchRequest]. It must not be used after the search handler
 // returns.
-type SearchWriter struct {
-	w ResponseWriter
+type SearchWriter interface {
+	// WriteEntry writes entry with optional controls to the client.
+	WriteEntry(entry *SearchResultEntry, controls ...Control) error
+
+	// WriteReference writes ref with optional controls to the client.
+	WriteReference(ref *SearchResultReference, controls ...Control) error
 }
 
-// WriteEntry writes entry with optional controls to the client.
-func (w *SearchWriter) WriteEntry(entry *SearchResultEntry, controls ...Control) error {
+// muxSearchWriter adapts [muxContext] to [SearchWriter] without exposing
+// [SearchWriter] on the request context.
+type muxSearchWriter muxContext
+
+// WriteEntry implements [SearchWriter].
+func (w *muxSearchWriter) WriteEntry(entry *SearchResultEntry, controls ...Control) error {
 	if entry == nil {
 		return errors.New("ldap: nil search result entry")
 	}
 	return w.w.WriteResponse(entry, controls...)
 }
 
-// WriteReference writes ref with optional controls to the client.
-func (w *SearchWriter) WriteReference(ref *SearchResultReference, controls ...Control) error {
+// WriteReference implements [SearchWriter].
+func (w *muxSearchWriter) WriteReference(ref *SearchResultReference, controls ...Control) error {
 	if ref == nil {
 		return errors.New("ldap: nil search result reference")
 	}
@@ -173,7 +181,7 @@ func (w *SearchWriter) WriteReference(ref *SearchResultReference, controls ...Co
 type ServeMux struct {
 	mu       sync.RWMutex
 	bind     func(context.Context, *BindRequest) (*BindResponse, error)
-	search   func(context.Context, *SearchWriter, *SearchRequest) error
+	search   func(context.Context, SearchWriter, *SearchRequest) error
 	modify   func(context.Context, *ModifyRequest) error
 	add      func(context.Context, *AddRequest) error
 	del      func(context.Context, *DelRequest) error
@@ -200,7 +208,7 @@ func (m *ServeMux) HandleBind(fn func(ctx context.Context, req *BindRequest) (*B
 // HandleSearch registers fn to handle [SearchRequest] messages. Returning nil
 // responds with [SearchResultDone] carrying [ResultSuccess]. HandleSearch
 // panics if fn is nil.
-func (m *ServeMux) HandleSearch(fn func(ctx context.Context, w *SearchWriter, req *SearchRequest) error) {
+func (m *ServeMux) HandleSearch(fn func(ctx context.Context, w SearchWriter, req *SearchRequest) error) {
 	if fn == nil {
 		panic("ldap: nil search handler")
 	}
@@ -341,7 +349,7 @@ func (m *ServeMux) ServeLDAP(ctx context.Context, w ResponseWriter, msg Message)
 			_ = w.WriteResponse(&SearchResultDone{Code: ResultUnwillingToPerform})
 			return
 		}
-		err := fn(reqCtx, &SearchWriter{w: w}, op)
+		err := fn(reqCtx, (*muxSearchWriter)(reqCtx), op)
 		reqCtx.writeResult(msg, err)
 
 	case *ModifyRequest:

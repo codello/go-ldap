@@ -266,7 +266,10 @@ func TestServeMux_Search(t *testing.T) {
 	doneCtrl := ldap.Control{Type: "1.2.3.6", Value: []byte("d")}
 
 	var mux ldap.ServeMux
-	mux.HandleSearch(func(ctx context.Context, w *ldap.SearchWriter, req *ldap.SearchRequest) error {
+	mux.HandleSearch(func(ctx context.Context, w ldap.SearchWriter, req *ldap.SearchRequest) error {
+		if _, ok := ctx.(ldap.SearchWriter); ok {
+			t.Error("ctx unexpectedly implements SearchWriter")
+		}
 		if err := w.WriteEntry(nil); err == nil {
 			t.Error("WriteEntry(nil) error = nil, want non-nil")
 		}
@@ -418,7 +421,7 @@ func TestServeMux_Errors(t *testing.T) {
 			returned := make(chan struct{})
 
 			var mux ldap.ServeMux
-			mux.HandleSearch(func(ctx context.Context, _ *ldap.SearchWriter, _ *ldap.SearchRequest) error {
+			mux.HandleSearch(func(ctx context.Context, _ ldap.SearchWriter, _ *ldap.SearchRequest) error {
 				close(started)
 				<-ctx.Done()
 				defer close(returned)

@@ -35,8 +35,8 @@ var (
 //
 // ServeLDAP receives a ctx for the current request. It carries the [*Session]
 // and [*Server] (see [SessionFromContext] and [ServerFromContext]). The ctx is
-// canceled with [ErrRequestAbandoned] when the request is abandoned or with
-// [ErrSessionClosed] when the session closes.
+// canceled when the handler returns, when the request is abandoned or when the
+// session closes.
 //
 // Requests run concurrently in separate goroutines, unless indicated otherwise
 // by [Server.Synchronous]. A panic in ServeLDAP is recovered, logged to
@@ -566,7 +566,7 @@ type Session struct {
 
 	// Lock ordering: writeMu must be acquired before mu when both are held.
 	writeMu sync.Mutex
-	conn    *Conn // writes are guarded by writeMu
+	conn    Conn // writes are guarded by writeMu
 
 	// session state, guarded by mu
 	mu            sync.Mutex
@@ -593,9 +593,9 @@ func (s *Server) newSession(parent context.Context, rawConn net.Conn) *Session {
 		remoteAddr: rawConn.RemoteAddr(),
 		cancel:     cancel,
 		peek:       pc,
-		conn:       NewConn(pc),
 		inflight:   make(map[MessageID]*inflightRequest),
 	}
+	sess.conn.reset(pc)
 	sess.ctx = context.WithValue(ctx, sessionContextKey, sess)
 	return sess
 }
@@ -746,10 +746,12 @@ func (s *Session) serve() {
 		} else {
 			s.inflight[req.id] = req
 			s.mu.Unlock()
-			s.wg.Go(func() {
+			s.wg.Add(1)
+			go func(s *Session, ctx context.Context, req *inflightRequest, msg Message) {
+				defer s.wg.Done()
 				defer s.finishRequest(req)
-				s.invokeHandler(reqCtx, req, msg)
-			})
+				s.invokeHandler(ctx, req, msg)
+			}(s, reqCtx, req, msg)
 		}
 	}
 }
