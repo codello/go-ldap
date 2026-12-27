@@ -2,6 +2,7 @@ package ldap_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -240,7 +241,7 @@ func TestMessage_WireRoundTrip(t *testing.T) {
 				Op: &ldap.ModifyDNRequest{
 					Entry:       "cn=a",
 					NewRDN:      "cn=b",
-					NewSuperior: new(ldap.DN("ou=x")),
+					NewSuperior: new("ou=x"),
 				},
 			},
 			wire: "30 1a 02 01 06 6c 15 04 04 636e3d61 04 04 636e3d62 01 01 00 80 04 6f753d78",
@@ -642,6 +643,23 @@ func TestError_Error(t *testing.T) {
 				t.Errorf("Error() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestErrorf(t *testing.T) {
+	t.Parallel()
+
+	err := ldap.Errorf(ldap.ResultInvalidCredentials, "bad password for %s", "alice")
+	ldapErr, ok := errors.AsType[*ldap.Error](err)
+	if !ok {
+		t.Fatalf("Errorf() returned %T, want *ldap.Error", err)
+	}
+	want := ldap.Result{
+		Code:              ldap.ResultInvalidCredentials,
+		DiagnosticMessage: "bad password for alice",
+	}
+	if !reflect.DeepEqual(ldapErr.Result, want) {
+		t.Errorf("Result = %+v, want %+v", ldapErr.Result, want)
 	}
 }
 

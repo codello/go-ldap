@@ -1,6 +1,9 @@
 package ldap
 
-import "strconv"
+import (
+	"fmt"
+	"strconv"
+)
 
 // ResultCode is the status code in an LDAP [Result] (RFC 4511, section 4.1.9).
 type ResultCode int
@@ -9,9 +12,17 @@ type ResultCode int
 // (LDAPResult in RFC 4511, section 4.1.9).
 type Result struct {
 	Code              ResultCode
-	MatchedDN         DN
+	MatchedDN         string
 	DiagnosticMessage string
 	Referral          []URI
+}
+
+// Errorf returns an [*Error] with code and a formatted diagnostic message.
+func Errorf(code ResultCode, format string, args ...any) error {
+	return &Error{
+		Code:              code,
+		DiagnosticMessage: fmt.Sprintf(format, args...),
+	}
 }
 
 // Error is an error carrying an LDAP [Result].

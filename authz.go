@@ -27,10 +27,10 @@ type AuthzID struct {
 // DNAuthzID returns an [AuthzID] for dn. An empty dn returns the anonymous
 // identity.
 func DNAuthzID(dn DN) AuthzID {
-	if dn == "" {
+	if len(dn) == 0 {
 		return AuthzID{}
 	}
-	return AuthzID{raw: AuthzPrefixDN + ":" + string(dn)}
+	return AuthzID{raw: AuthzPrefixDN + ":" + dn.String()}
 }
 
 // UserAuthzID returns an [AuthzID] for username.
@@ -39,7 +39,8 @@ func UserAuthzID(username string) AuthzID {
 }
 
 // ParseAuthzID parses an authorization identity in wire string form. The prefix
-// is validated against RFC 4520, section 3.12. The value must be valid UTF-8.
+// is validated against RFC 4520, section 3.12. The value must be valid UTF-8,
+// and values with the [AuthzPrefixDN] prefix must be valid RFC 4514 DNs.
 //
 // An empty string or "dn:" returns the anonymous identity.
 func ParseAuthzID(s string) (AuthzID, error) {
@@ -57,9 +58,13 @@ func ParseAuthzID(s string) (AuthzID, error) {
 	if !utf8.ValidString(val) {
 		return AuthzID{}, errors.New("ldap: invalid authzId: value is not valid UTF-8")
 	}
-	// TODO Validate DN syntax for AuthzPrefixDN once DN.IsValid is implemented.
-	if val == "" && strings.EqualFold(p, AuthzPrefixDN) {
-		return AuthzID{}, nil
+	if strings.EqualFold(p, AuthzPrefixDN) {
+		if val == "" {
+			return AuthzID{}, nil
+		}
+		if !ValidDN(val) {
+			return AuthzID{}, errors.New("ldap: invalid authzId: invalid DN syntax")
+		}
 	}
 	if lower {
 		return AuthzID{raw: s}, nil
@@ -98,9 +103,13 @@ func (a AuthzID) Split() (prefix, value string) {
 // DN returns the Distinguished Name in a if a has the [AuthzPrefixDN] prefix.
 func (a AuthzID) DN() (DN, bool) {
 	if val, ok := strings.CutPrefix(a.raw, AuthzPrefixDN+":"); ok {
-		return DN(val), true
+		dn, err := ParseDN(val)
+		if err != nil {
+			return nil, false
+		}
+		return dn, true
 	}
-	return "", false
+	return nil, false
 }
 
 // Username returns the user identifier in a if a has the [AuthzPrefixUser]

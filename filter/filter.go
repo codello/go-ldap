@@ -2,11 +2,23 @@
 // section 4.5.1.7.
 package filter
 
-import "codello.dev/asn1"
+import (
+	"encoding"
+	"fmt"
+
+	"codello.dev/asn1"
+)
 
 // Filter is an LDAP search filter (RFC 4511, section 4.5.1.7). All concrete
 // implementations are pointer types. Unknown filter types decode as nil.
+//
+// String, AppendText, and MarshalText format a filter in RFC 4515 string form
+// without validating attribute descriptions or matching rule identifiers. The
+// output is only a valid RFC 4515 filter when those fields are valid.
 type Filter interface {
+	fmt.Stringer
+	encoding.TextAppender
+	encoding.TextMarshaler
 	isFilter(_ asn1.ChoiceOf[filterAlts])
 }
 

@@ -7,8 +7,12 @@ import (
 	"codello.dev/ldap/filter"
 )
 
-// ldapStringSchema is the ASN.1 schema of an LDAPString.
-var ldapStringSchema = &asn1.Schema{Name: "LDAPString", Builtin: asn1.BuiltinOctetString}
+// ASN.1 schemas for RFC 4511 string types.
+var (
+	ldapStringSchema     = &asn1.Schema{Name: "LDAPString", Builtin: asn1.BuiltinOctetString}
+	ldapDNSchema         = &asn1.Schema{Name: "LDAPDN", Builtin: asn1.BuiltinOctetString}
+	relativeLDAPDNSchema = &asn1.Schema{Name: "RelativeLDAPDN", Builtin: asn1.BuiltinOctetString}
+)
 
 // operationAlts defines the ASN.1 CHOICE alternatives for [Operation].
 type operationAlts struct {
@@ -81,16 +85,6 @@ func (MessageID) ASN1Schema() *asn1.Schema {
 			Value: asn1.Bounds{Lower: 0, Upper: math.MaxInt32},
 		},
 	}
-}
-
-// ASN1Schema implements [asn1.SchemaDefiner].
-func (DN) ASN1Schema() *asn1.Schema {
-	return &asn1.Schema{Name: "LDAPDN", Builtin: asn1.BuiltinOctetString}
-}
-
-// ASN1Schema implements [asn1.SchemaDefiner].
-func (RDN) ASN1Schema() *asn1.Schema {
-	return &asn1.Schema{Name: "RelativeLDAPDN", Builtin: asn1.BuiltinOctetString}
 }
 
 // ASN1Schema implements [asn1.SchemaDefiner].
@@ -233,7 +227,7 @@ func (Result) ASN1Schema() *asn1.Schema {
 		Builtin: asn1.BuiltinSequence,
 		Components: []asn1.Component{
 			{Name: "resultCode", Schema: asn1.ComponentSchema[ResultCode]()},
-			{Name: "matchedDN", Schema: asn1.ComponentSchema[DN]()},
+			{Name: "matchedDN", Schema: ldapDNSchema},
 			{Name: "diagnosticMessage", Schema: ldapStringSchema},
 			{
 				Name:     "referral",
@@ -270,7 +264,7 @@ func (*BindRequest) ASN1Schema() *asn1.Schema {
 					Value: asn1.Bounds{Lower: 1, Upper: 127},
 				},
 			},
-			{Name: "name", Schema: asn1.ComponentSchema[DN]()},
+			{Name: "name", Schema: ldapDNSchema},
 			{Name: "authentication", Schema: asn1.ComponentSchema[AuthenticationChoice]()},
 		},
 		Extensible: true,
@@ -361,7 +355,7 @@ func (*SearchRequest) ASN1Schema() *asn1.Schema {
 		Builtin:  asn1.BuiltinSequence,
 		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 3}},
 		Components: []asn1.Component{
-			{Name: "baseObject", Schema: asn1.ComponentSchema[DN]()},
+			{Name: "baseObject", Schema: ldapDNSchema},
 			{Name: "scope", Schema: asn1.ComponentSchema[SearchScope]()},
 			{Name: "derefAliases", Schema: asn1.ComponentSchema[DerefAliases]()},
 			{
@@ -403,7 +397,7 @@ func (*SearchResultEntry) ASN1Schema() *asn1.Schema {
 		Builtin:  asn1.BuiltinSequence,
 		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 4}},
 		Components: []asn1.Component{
-			{Name: "objectName", Schema: asn1.ComponentSchema[DN]()},
+			{Name: "objectName", Schema: ldapDNSchema},
 			{
 				Name: "attributes",
 				Schema: &asn1.Schema{
@@ -482,7 +476,7 @@ func (*ModifyRequest) ASN1Schema() *asn1.Schema {
 		Builtin:  asn1.BuiltinSequence,
 		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 6}},
 		Components: []asn1.Component{
-			{Name: "object", Schema: asn1.ComponentSchema[DN]()},
+			{Name: "object", Schema: ldapDNSchema},
 			{
 				Name: "changes",
 				Schema: &asn1.Schema{
@@ -513,7 +507,7 @@ func (*AddRequest) ASN1Schema() *asn1.Schema {
 		Builtin:  asn1.BuiltinSequence,
 		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 8}},
 		Components: []asn1.Component{
-			{Name: "entry", Schema: asn1.ComponentSchema[DN]()},
+			{Name: "entry", Schema: ldapDNSchema},
 			{
 				Name: "attributes",
 				Schema: &asn1.Schema{
@@ -568,13 +562,13 @@ func (*ModifyDNRequest) ASN1Schema() *asn1.Schema {
 		Builtin:  asn1.BuiltinSequence,
 		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 12}},
 		Components: []asn1.Component{
-			{Name: "entry", Schema: asn1.ComponentSchema[DN]()},
-			{Name: "newrdn", Schema: asn1.ComponentSchema[RDN]()},
+			{Name: "entry", Schema: ldapDNSchema},
+			{Name: "newrdn", Schema: relativeLDAPDNSchema},
 			{Name: "deleteoldrdn", Schema: asn1.ComponentSchema[bool]()},
 			{
 				Name:     "newSuperior",
 				Taggings: []asn1.Tagging{{Tag: asn1.ClassContextSpecific | 0}},
-				Schema:   asn1.ComponentSchema[DN](),
+				Schema:   ldapDNSchema,
 				Optional: true,
 			},
 		},
@@ -597,7 +591,7 @@ func (*CompareRequest) ASN1Schema() *asn1.Schema {
 		Builtin:  asn1.BuiltinSequence,
 		Taggings: []asn1.Tagging{{Tag: asn1.ClassApplication | 14}},
 		Components: []asn1.Component{
-			{Name: "entry", Schema: asn1.ComponentSchema[DN]()},
+			{Name: "entry", Schema: ldapDNSchema},
 			{Name: "ava", Schema: asn1.ComponentSchema[AttributeValueAssertion]()},
 		},
 		Extensible: true,

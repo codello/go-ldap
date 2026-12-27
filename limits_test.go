@@ -31,7 +31,7 @@ func TestDefaultLimits(t *testing.T) {
 	srv := &ldap.Server{
 		Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
 			sess := ldap.SessionFromContext(ctx)
-			sess.SetAuthzID(ldap.DNAuthzID("cn=alice"))
+			sess.SetAuthzID(ldap.DNAuthzID(ldap.MustParseDN("cn=alice")))
 			authLimits <- ldap.DefaultLimits(sess)
 			_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 		}),

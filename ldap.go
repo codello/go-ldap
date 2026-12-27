@@ -29,14 +29,6 @@ var EncodingOptions asn1.Option = &encodingOptions
 // section 4.1.1.1). Valid values are in the range 0 to 2^31 - 1.
 type MessageID uint32
 
-// DN is a Distinguished Name in RFC 4514 string form (LDAPDN in RFC 4511,
-// section 4.1.3).
-type DN string
-
-// RDN is a Relative Distinguished Name in RFC 4514 string form
-// (RelativeLDAPDN in RFC 4511, section 4.1.3).
-type RDN string
-
 // OID is an Object Identifier in dotted numeric string form (LDAPOID in
 // RFC 4511, section 4.1.2).
 type OID string

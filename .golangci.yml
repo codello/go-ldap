@@ -119,8 +119,8 @@ linters:
     funcorder:
       struct-method: false
 
-    # ProtocolDefaults is middleware returning Handler. Result.ToResponse
-    # returns the Response choice interface for an operation.
+    # ProtocolDefaults returns Handler. filter.Parse returns the sealed Filter
+    # choice interface.
     ireturn:
       allow:
         - anon
@@ -130,6 +130,7 @@ linters:
         - generic
         - codello.dev/ldap.Handler
         - codello.dev/ldap.Response
+        - codello.dev/ldap/filter.Filter
 
     # Each nolint directive must name the linter and give a reason. nolintlint
     # reports unused directives.

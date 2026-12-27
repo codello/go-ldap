@@ -38,7 +38,7 @@ type Response interface {
 // section 4.2).
 type BindRequest struct {
 	Version        int
-	Name           DN
+	Name           string
 	Authentication AuthenticationChoice
 }
 
@@ -131,7 +131,7 @@ func (d DerefAliases) String() string {
 // SearchRequest requests entries matching a search filter (RFC 4511,
 // section 4.5.1).
 type SearchRequest struct {
-	BaseObject   DN
+	BaseObject   string
 	Scope        SearchScope
 	DerefAliases DerefAliases
 	SizeLimit    uint32
@@ -144,7 +144,7 @@ type SearchRequest struct {
 // SearchResultEntry carries a single entry matched by a [SearchRequest]
 // (RFC 4511, section 4.5.2).
 type SearchResultEntry struct {
-	ObjectName DN
+	ObjectName string
 	Attributes []PartialAttribute
 }
 
@@ -196,7 +196,7 @@ type ModifyChange struct {
 // ModifyRequest modifies an existing entry in the directory (RFC 4511,
 // section 4.6).
 type ModifyRequest struct {
-	Object  DN
+	Object  string
 	Changes []ModifyChange
 }
 
@@ -208,7 +208,7 @@ type ModifyResponse struct {
 
 // AddRequest adds a new entry to the directory (RFC 4511, section 4.7).
 type AddRequest struct {
-	Entry      DN
+	Entry      string
 	Attributes []Attribute
 }
 
@@ -221,7 +221,7 @@ type AddResponse struct {
 // DelRequest deletes the named leaf entry from the directory (RFC 4511,
 // section 4.8).
 type DelRequest struct {
-	Entry DN
+	Entry string
 }
 
 // DelResponse is the server response to a [DelRequest] (RFC 4511,
@@ -233,10 +233,10 @@ type DelResponse struct {
 // ModifyDNRequest renames or moves an entry in the directory (RFC 4511,
 // section 4.9).
 type ModifyDNRequest struct {
-	Entry        DN
-	NewRDN       RDN
+	Entry        string
+	NewRDN       string
 	DeleteOldRDN bool
-	NewSuperior  *DN
+	NewSuperior  *string
 }
 
 // ModifyDNResponse is the server response to a [ModifyDNRequest] (RFC 4511,
@@ -248,7 +248,7 @@ type ModifyDNResponse struct {
 // CompareRequest tests whether an entry contains a given attribute value
 // (RFC 4511, section 4.10).
 type CompareRequest struct {
-	Entry DN
+	Entry string
 	AVA   AttributeValueAssertion
 }
 

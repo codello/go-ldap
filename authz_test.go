@@ -21,8 +21,8 @@ func TestParseAuthzID(t *testing.T) {
 		"Anonymous":              {"", ldap.AuthzID{}},
 		"EmptyDN":                {"dn:", ldap.AuthzID{}},
 		"UpperEmptyDN":           {"DN:", ldap.AuthzID{}},
-		"DN":                     {"dn:cn=alice", ldap.DNAuthzID("cn=alice")},
-		"UpperDN":                {"DN:cn=bob", ldap.DNAuthzID("cn=bob")},
+		"DN":                     {"dn:cn=alice", ldap.DNAuthzID(ldap.MustParseDN("cn=alice"))},
+		"UpperDN":                {"DN:cn=bob", ldap.DNAuthzID(ldap.MustParseDN("cn=bob"))},
 		"User":                   {"u:alice", ldap.UserAuthzID("alice")},
 		"UpperUser":              {"U:bob", ldap.UserAuthzID("bob")},
 		"EmptyUser":              {"u:", ldap.UserAuthzID("")},
@@ -48,6 +48,8 @@ func TestParseAuthzID(t *testing.T) {
 		"SpacePrefix": "bad space:val",
 		"NonASCII":    "\u212a:kelvin",
 		"InvalidUTF8": "u:\xff",
+		"InvalidDN":   "dn:not-a-dn",
+		"UpperBadDN":  "DN:cn=a,",
 	}
 	for name, in := range invalid {
 		t.Run("Invalid/"+name, func(t *testing.T) {
@@ -83,15 +85,15 @@ func TestAuthzID(t *testing.T) {
 			wantAnon: true,
 		},
 		"EmptyDN": {
-			id:       ldap.DNAuthzID(""),
+			id:       ldap.DNAuthzID(nil),
 			wantAnon: true,
 		},
 		"DN": {
-			id:         ldap.DNAuthzID("uid=alice,dc=example,dc=com"),
+			id:         ldap.DNAuthzID(ldap.MustParseDN("uid=alice,dc=example,dc=com")),
 			wantStr:    "dn:uid=alice,dc=example,dc=com",
 			wantPrefix: ldap.AuthzPrefixDN,
 			wantValue:  "uid=alice,dc=example,dc=com",
-			wantDN:     "uid=alice,dc=example,dc=com",
+			wantDN:     ldap.MustParseDN("uid=alice,dc=example,dc=com"),
 			wantIsDN:   true,
 		},
 		"User": {
@@ -128,8 +130,8 @@ func TestAuthzID(t *testing.T) {
 			if p, v := tc.id.Split(); p != tc.wantPrefix || v != tc.wantValue {
 				t.Errorf("Split() = (%q, %q), want (%q, %q)", p, v, tc.wantPrefix, tc.wantValue)
 			}
-			if dn, ok := tc.id.DN(); ok != tc.wantIsDN || dn != tc.wantDN {
-				t.Errorf("DN() = (%q, %t), want (%q, %t)", dn, ok, tc.wantDN, tc.wantIsDN)
+			if dn, ok := tc.id.DN(); ok != tc.wantIsDN || !dn.Equal(tc.wantDN) {
+				t.Errorf("DN() = (%v, %t), want (%v, %t)", dn, ok, tc.wantDN, tc.wantIsDN)
 			}
 			if u, ok := tc.id.Username(); ok != tc.wantIsUser || u != tc.wantUser {
 				t.Errorf("Username() = (%q, %t), want (%q, %t)", u, ok, tc.wantUser, tc.wantIsUser)
@@ -148,7 +150,7 @@ func TestAuthzID_TextMarshaling(t *testing.T) {
 
 	tests := map[string]ldap.AuthzID{
 		"Anonymous": {},
-		"DN":        ldap.DNAuthzID("cn=alice"),
+		"DN":        ldap.DNAuthzID(ldap.MustParseDN("cn=alice")),
 		"User":      ldap.UserAuthzID("alice"),
 		"Custom":    custom,
 	}

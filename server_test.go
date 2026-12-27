@@ -731,7 +731,7 @@ func TestSession_AuthzID(t *testing.T) {
 				if !sess.AuthzID().IsAnonymous() {
 					t.Errorf("initial AuthzID = %q, want anonymous", sess.AuthzID())
 				}
-				sess.SetAuthzID(ldap.DNAuthzID("cn=alice"))
+				sess.SetAuthzID(ldap.DNAuthzID(ldap.MustParseDN("cn=alice")))
 				_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 			case *ldap.DelRequest:
 				_ = w.WriteResponse(&ldap.DelResponse{

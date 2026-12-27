@@ -127,7 +127,7 @@ func TestProtocolDefaults_Bind(t *testing.T) {
 			version:          3,
 			wantCode:         ldap.ResultSuccess,
 			wantNextCalled:   true,
-			wantFinalAuthzID: ldap.DNAuthzID("cn=bob"),
+			wantFinalAuthzID: ldap.DNAuthzID(ldap.MustParseDN("cn=bob")),
 		},
 		"NonVersion3RejectsAndResets": {
 			version:          2,
@@ -154,14 +154,14 @@ func TestProtocolDefaults_Bind(t *testing.T) {
 					switch op := msg.Op.(type) {
 					case *ldap.BindRequest:
 						if msg.ID == 1 {
-							sess.SetAuthzID(ldap.DNAuthzID("cn=alice"))
+							sess.SetAuthzID(ldap.DNAuthzID(ldap.MustParseDN("cn=alice")))
 							_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 							return
 						}
 						nextCalled.Store(true)
 						inFlightAtBind <- sess.InFlight()
 						authzAtBind <- sess.AuthzID()
-						sess.SetAuthzID(ldap.DNAuthzID(op.Name))
+						sess.SetAuthzID(ldap.DNAuthzID(ldap.MustParseDN(op.Name)))
 						_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 					case *ldap.SearchRequest:
 						close(searchStarted)
@@ -229,7 +229,7 @@ func TestProtocolDefaults_Bind(t *testing.T) {
 				switch msg.Op.(type) {
 				case *ldap.BindRequest:
 					if msg.ID == 1 {
-						sess.SetAuthzID(ldap.DNAuthzID("cn=alice"))
+						sess.SetAuthzID(ldap.DNAuthzID(ldap.MustParseDN("cn=alice")))
 						_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 						return
 					}
