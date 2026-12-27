@@ -33,7 +33,7 @@ func TestParseAuthzID(t *testing.T) {
 			t.Parallel()
 			got, err := ldap.ParseAuthzID(tc.in)
 			if err != nil {
-				t.Fatalf("ParseAuthzID(%q) unexpected error: %v", tc.in, err)
+				t.Fatalf("ParseAuthzID(%q) error = %v", tc.in, err)
 			}
 			if got != tc.want {
 				t.Errorf("ParseAuthzID(%q) = %q, want %q", tc.in, got, tc.want)
@@ -140,57 +140,21 @@ func TestAuthzID(t *testing.T) {
 	}
 }
 
-func TestAuthzID_TextMarshaling(t *testing.T) {
+func TestAuthzID_Text(t *testing.T) {
 	t.Parallel()
 
 	custom, err := ldap.ParseAuthzID("x-custom:val")
 	if err != nil {
-		t.Fatalf("ParseAuthzID error: %v", err)
+		t.Fatalf("ParseAuthzID() error = %v", err)
 	}
 
-	tests := map[string]ldap.AuthzID{
-		"Anonymous": {},
-		"DN":        ldap.DNAuthzID(ldap.MustParseDN("cn=alice")),
-		"User":      ldap.UserAuthzID("alice"),
-		"Custom":    custom,
-	}
-	for name, want := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			data, err := want.MarshalText()
-			if err != nil {
-				t.Fatalf("MarshalText() error: %v", err)
-			}
-			if string(data) != want.String() {
-				t.Errorf("MarshalText() = %q, want %q", data, want.String())
-			}
-
-			appended, err := want.AppendText([]byte("pre:"))
-			if err != nil {
-				t.Fatalf("AppendText() error: %v", err)
-			}
-			if string(appended) != "pre:"+want.String() {
-				t.Errorf("AppendText() = %q, want %q", appended, "pre:"+want.String())
-			}
-
-			var got ldap.AuthzID
-			if err := got.UnmarshalText(data); err != nil {
-				t.Fatalf("UnmarshalText(%q) error: %v", data, err)
-			}
-			if got != want {
-				t.Errorf("UnmarshalText(%q) = %q, want %q", data, got, want)
-			}
-		})
-	}
-
-	t.Run("UnmarshalErrorPreservesReceiver", func(t *testing.T) {
-		t.Parallel()
-		id := ldap.UserAuthzID("alice")
-		if err := id.UnmarshalText([]byte("no-colon")); err == nil {
-			t.Fatal("UnmarshalText(invalid) = nil, want error")
-		}
-		if id != ldap.UserAuthzID("alice") {
-			t.Errorf("receiver mutated on failed UnmarshalText: got %q", id)
-		}
-	})
+	testTextCodec(t,
+		map[string]ldap.AuthzID{
+			"Anonymous": {},
+			"DN":        ldap.DNAuthzID(ldap.MustParseDN("cn=alice")),
+			"User":      ldap.UserAuthzID("alice"),
+			"Custom":    custom,
+		},
+		func(a, b ldap.AuthzID) bool { return a == b },
+	)
 }

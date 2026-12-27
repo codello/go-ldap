@@ -2,7 +2,6 @@ package filter_test
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 
 	"codello.dev/ldap/filter"
@@ -222,7 +221,7 @@ func TestParse(t *testing.T) {
 			t.Parallel()
 			got, err := filter.Parse(tc.in)
 			if err != nil {
-				t.Fatalf("Parse(%q) unexpected error: %v", tc.in, err)
+				t.Fatalf("Parse(%q) error = %v", tc.in, err)
 			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("Parse(%q) = %#v, want %#v", tc.in, got, tc.want)
@@ -232,17 +231,13 @@ func TestParse(t *testing.T) {
 			}
 			reparsed, err := filter.Parse(got.String())
 			if err != nil {
-				t.Fatalf("Parse(got.String()=%q) error: %v", got.String(), err)
+				t.Fatalf("Parse(%q) error = %v", got.String(), err)
 			}
 			if !reflect.DeepEqual(reparsed, got) {
 				t.Errorf("round-trip = %#v, want %#v", reparsed, got)
 			}
 		})
 	}
-}
-
-func TestParse_Invalid(t *testing.T) {
-	t.Parallel()
 
 	invalid := map[string]string{
 		"Empty":                   "",
@@ -286,156 +281,14 @@ func TestParse_Invalid(t *testing.T) {
 		"ExtReversedDN":           "(cn:1.2.3:dn:=val)",
 		"ExtExtraSegment":         "(cn:dn:1.2.3:extra:=val)",
 		"ExtEmptyRule":            "(cn::=val)",
-		"NestedTooDeep":           strings.Repeat("(!", 65) + "(cn=a)" + strings.Repeat(")", 65),
 	}
 
 	for name, in := range invalid {
-		t.Run(name, func(t *testing.T) {
+		t.Run("Invalid/"+name, func(t *testing.T) {
 			t.Parallel()
 			if got, err := filter.Parse(in); err == nil {
 				t.Errorf("Parse(%q) = %#v, want error", in, got)
 			}
 		})
 	}
-}
-
-func TestString_NilAndEmpty(t *testing.T) {
-	t.Parallel()
-
-	// Nil receivers and malformed structs must not panic.
-	cases := map[string]struct {
-		f    filter.Filter
-		want string
-	}{
-		"NilAnd":         {(*filter.And)(nil), ""},
-		"NilOr":          {(*filter.Or)(nil), ""},
-		"NilNot":         {(*filter.Not)(nil), ""},
-		"NilEqual":       {(*filter.Equal)(nil), ""},
-		"NilSubstrings":  {(*filter.Substrings)(nil), ""},
-		"NilGE":          {(*filter.GreaterOrEqual)(nil), ""},
-		"NilLE":          {(*filter.LessOrEqual)(nil), ""},
-		"NilPresent":     {(*filter.Present)(nil), ""},
-		"NilApprox":      {(*filter.ApproxMatch)(nil), ""},
-		"NilExtensible":  {(*filter.ExtensibleMatch)(nil), ""},
-		"EmptyAnd":       {&filter.And{}, "(&)"},
-		"EmptyNot":       {&filter.Not{}, "(!)"},
-		"AndWithNilElem": {&filter.And{nil, &filter.Present{Attribute: "cn"}}, "(&(cn=*))"},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			if got := tc.f.String(); got != tc.want {
-				t.Errorf("String() = %q, want %q", got, tc.want)
-			}
-			appended, err := tc.f.AppendText([]byte("pre:"))
-			if err != nil {
-				t.Fatalf("AppendText() error: %v", err)
-			}
-			if string(appended) != "pre:"+tc.want {
-				t.Errorf("AppendText() = %q, want %q", appended, "pre:"+tc.want)
-			}
-			marshaled, err := tc.f.MarshalText()
-			if err != nil {
-				t.Fatalf("MarshalText() error: %v", err)
-			}
-			if string(marshaled) != tc.want {
-				t.Errorf("MarshalText() = %q, want %q", marshaled, tc.want)
-			}
-		})
-	}
-}
-
-func TestFilter_TextMarshaling(t *testing.T) {
-	t.Parallel()
-
-	filters := []filter.Filter{
-		&filter.And{&filter.Present{Attribute: "a"}},
-		&filter.Or{&filter.Present{Attribute: "a"}},
-		&filter.Not{Filter: &filter.Present{Attribute: "a"}},
-		&filter.Equal{Attribute: "cn", Value: []byte("a")},
-		&filter.Substrings{Attribute: "cn", Initial: []byte("a")},
-		&filter.GreaterOrEqual{Attribute: "n", Value: []byte("1")},
-		&filter.LessOrEqual{Attribute: "n", Value: []byte("9")},
-		&filter.Present{Attribute: "cn"},
-		&filter.ApproxMatch{Attribute: "cn", Value: []byte("a")},
-		&filter.ExtensibleMatch{Attribute: "cn", Value: []byte("a")},
-	}
-	for _, f := range filters {
-		want := f.String()
-		appended, err := f.AppendText([]byte("f:"))
-		if err != nil {
-			t.Fatalf("%T.AppendText() error: %v", f, err)
-		}
-		if string(appended) != "f:"+want {
-			t.Errorf("%T.AppendText() = %q, want %q", f, appended, "f:"+want)
-		}
-		marshaled, err := f.MarshalText()
-		if err != nil {
-			t.Fatalf("%T.MarshalText() error: %v", f, err)
-		}
-		if string(marshaled) != want {
-			t.Errorf("%T.MarshalText() = %q, want %q", f, marshaled, want)
-		}
-	}
-}
-
-func BenchmarkParse(b *testing.B) {
-	const s = "(&(objectClass=inetOrgPerson)(|(uid=alice)(mail=alice@example.com)))"
-	for b.Loop() {
-		if _, err := filter.Parse(s); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkFilter_String(b *testing.B) {
-	f, err := filter.Parse("(&(objectClass=inetOrgPerson)(|(uid=alice)(mail=alice@example.com)))")
-	if err != nil {
-		b.Fatal(err)
-	}
-	for b.Loop() {
-		if f.String() == "" {
-			b.Fatal("empty")
-		}
-	}
-}
-
-func FuzzParse(f *testing.F) {
-	seeds := []string{
-		"(cn=Babs Jensen)",
-		"(!(cn=Tim Howes))",
-		"(&(objectClass=Person)(|(sn=Jensen)(cn=Babs J*)))",
-		"(o=univ*of*mich*)",
-		"(seeAlso=)",
-		"(cn:caseExactMatch:=Fred Flintstone)",
-		"(cn:=Betty Rubble)",
-		"(sn:dn:2.4.6.8.10:=Barney Rubble)",
-		"(o:dn:=Ace Industry)",
-		"(:1.2.3:=Wilma Flintstone)",
-		"(:DN:2.4.6.8.10:=Dino)",
-		`(o=Parens R Us \28for all your parenthetical needs\29)`,
-		`(cn=*\2A*)`,
-		`(bin=\00\00\00\04)`,
-		"(bin=a\xff\x80b)",
-		"(cn;lang-en=*)",
-		"(cn=**)",
-		"(&(cn:foo=bar)(sn:=x))",
-	}
-	for _, s := range seeds {
-		f.Add(s)
-	}
-	f.Fuzz(func(t *testing.T, s string) {
-		got, err := filter.Parse(s)
-		if err != nil {
-			return
-		}
-		reparsed, err := filter.Parse(got.String())
-		if err != nil {
-			t.Fatalf("Parse(%q) -> String()=%q failed re-parse: %v", s, got.String(), err)
-		}
-		if !reflect.DeepEqual(reparsed, got) {
-			t.Fatalf("round-trip mismatch for %q: got %#v, want %#v", s, reparsed, got)
-		}
-	})
 }

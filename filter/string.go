@@ -68,7 +68,7 @@ func (f *ExtensibleMatch) MarshalText() ([]byte, error) { return marshalFilter(f
 
 // formatFilter formats f into a stack-allocated buffer for common filter sizes.
 func formatFilter(f Filter) string {
-	var buf [64]byte
+	var buf [128]byte
 	b, _ := f.AppendText(buf[:0])
 	return string(b)
 }

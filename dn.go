@@ -36,7 +36,7 @@ type AttributeTypeAndValue struct {
 }
 
 // ParseDN parses an RFC 4514 Distinguished Name string. An empty string
-// returns a nil [DN] and a nil error.
+// returns an empty [DN] and a nil error.
 func ParseDN(s string) (DN, error) {
 	if s == "" {
 		return nil, nil
@@ -60,7 +60,7 @@ func ValidDN(s string) bool {
 	if s == "" {
 		return true
 	}
-	p := dnParser{s: s, kind: "DN"}
+	p := dnParser{s: s, kind: "DN", validate: true}
 	return p.validateDN() == nil
 }
 
@@ -75,7 +75,7 @@ func ParseRDN(s string) (RDN, error) {
 		return nil, err
 	}
 	if p.pos != len(p.s) {
-		return nil, p.errf("unexpected %q at offset %d", p.s[p.pos], p.pos)
+		return nil, p.errByteAt("unexpected", p.s[p.pos], p.pos)
 	}
 	return rdn, nil
 }
@@ -85,7 +85,7 @@ func ValidRDN(s string) bool {
 	if s == "" {
 		return false
 	}
-	p := dnParser{s: s, kind: "RDN"}
+	p := dnParser{s: s, kind: "RDN", validate: true}
 	return p.validateRDN() == nil && p.pos == len(p.s)
 }
 
@@ -96,7 +96,7 @@ func (d DN) String() string {
 	if len(d) == 0 {
 		return ""
 	}
-	var buf [64]byte
+	var buf [128]byte
 	return string(d.appendText(buf[:0]))
 }
 
@@ -135,14 +135,14 @@ func (d *DN) UnmarshalText(text []byte) error {
 }
 
 // Parent returns the parent of d by dropping its leftmost RDN. It returns
-// (nil, true) when d has one RDN, and (nil, false) when d is empty.
-// The returned DN shares backing memory with d.
+// an empty [DN] and true when d has one RDN, and an empty [DN] and false when
+// d is empty. The returned DN shares backing memory with d.
 func (d DN) Parent() (DN, bool) {
 	switch len(d) {
 	case 0:
 		return nil, false
 	case 1:
-		return DN{}, true
+		return nil, true
 	default:
 		return d[1:], true
 	}
@@ -194,7 +194,7 @@ func (d DN) HasSuffixFunc(base DN, eq func(a, b AttributeTypeAndValue) bool) boo
 
 // CutSuffix removes base from the end of d if d ends with base, using the same
 // comparison rules as [DN.Equal]. If base matches, it returns the remaining
-// leading RDNs (nil if d equals base) and true.
+// leading RDNs (empty if d equals base) and true.
 // The returned DN shares backing memory with d.
 func (d DN) CutSuffix(base DN) (DN, bool) {
 	return d.CutSuffixFunc(base, AttributeTypeAndValue.Equal)
@@ -202,7 +202,7 @@ func (d DN) CutSuffix(base DN) (DN, bool) {
 
 // CutSuffixFunc removes base from the end of d if d ends with base, using
 // [DN.EqualFunc] with eq. If base matches, it returns the remaining leading
-// RDNs (nil if d equals base) and true.
+// RDNs (empty if d equals base) and true.
 // The returned DN shares backing memory with d.
 func (d DN) CutSuffixFunc(base DN, eq func(a, b AttributeTypeAndValue) bool) (DN, bool) {
 	if len(d) < len(base) {
@@ -441,16 +441,34 @@ func (a AttributeTypeAndValue) EqualFold(other AttributeTypeAndValue) bool {
 	return strings.EqualFold(a.Value, other.Value)
 }
 
+// errInvalidDN is a sentinel returned during validation to avoid allocating
+// formatted error messages.
+var errInvalidDN = errors.New("ldap: invalid DN")
+
 // dnParser parses or validates an RFC 4514 DN or RDN string.
 type dnParser struct {
-	s    string
-	pos  int
-	kind string
+	s        string
+	pos      int
+	kind     string
+	validate bool
 }
 
-// errf formats a syntax error with the parser's kind prefix ("DN" or "RDN").
-func (p *dnParser) errf(format string, args ...any) error {
-	return fmt.Errorf("ldap: invalid %s: %s", p.kind, fmt.Sprintf(format, args...))
+// errAt formats a syntax error with an offset, or returns errInvalidDN when
+// validating.
+func (p *dnParser) errAt(msg string, pos int) error {
+	if p.validate {
+		return errInvalidDN
+	}
+	return fmt.Errorf("ldap: invalid %s: %s at offset %d", p.kind, msg, pos)
+}
+
+// errByteAt formats a syntax error with a byte and offset, or returns
+// errInvalidDN when validating.
+func (p *dnParser) errByteAt(msg string, c byte, pos int) error {
+	if p.validate {
+		return errInvalidDN
+	}
+	return fmt.Errorf("ldap: invalid %s: %s %q at offset %d", p.kind, msg, c, pos)
 }
 
 // parseDN parses a non-empty DN string into a slice of RDNs.
@@ -492,7 +510,7 @@ func (p *dnParser) validateDN() error {
 		// validateRDN only stops at ',' or end of string.
 		p.pos++
 		if p.pos == len(p.s) {
-			return errors.New("ldap: invalid DN: trailing comma")
+			return errInvalidDN
 		}
 	}
 }
@@ -535,13 +553,13 @@ func (p *dnParser) parseATV() (AttributeTypeAndValue, error) {
 		return AttributeTypeAndValue{}, err
 	}
 	if p.pos < len(p.s) && p.s[p.pos] == '#' {
-		raw, err := p.parseHexValue(true)
+		raw, err := p.parseHexValue()
 		if err != nil {
 			return AttributeTypeAndValue{}, err
 		}
 		return AttributeTypeAndValue{Type: typ, BER: raw}, nil
 	}
-	val, err := p.parseStringValue(true)
+	val, err := p.parseStringValue()
 	if err != nil {
 		return AttributeTypeAndValue{}, err
 	}
@@ -554,10 +572,10 @@ func (p *dnParser) validateATV() error {
 		return err
 	}
 	if p.pos < len(p.s) && p.s[p.pos] == '#' {
-		_, err := p.parseHexValue(false)
+		_, err := p.parseHexValue()
 		return err
 	}
-	_, err := p.parseStringValue(false)
+	_, err := p.parseStringValue()
 	return err
 }
 
@@ -565,17 +583,20 @@ func (p *dnParser) validateATV() error {
 func (p *dnParser) parseAttributeType() (string, error) {
 	typ, _, ok := strings.Cut(p.s[p.pos:], "=")
 	if !ok {
-		return "", p.errf("missing '=' at offset %d", p.pos)
+		return "", p.errAt("missing '='", p.pos)
 	}
 	if !isAttributeType(typ) {
-		return "", p.errf("invalid attribute type %q", typ)
+		if p.validate {
+			return "", errInvalidDN
+		}
+		return "", fmt.Errorf("ldap: invalid %s: invalid attribute type %q", p.kind, typ)
 	}
 	p.pos += len(typ) + 1
 	return typ, nil
 }
 
 // parseHexValue reads an RFC 4514 hexstring (SHARP 1*hexpair).
-func (p *dnParser) parseHexValue(collect bool) (ber.RawValue, error) {
+func (p *dnParser) parseHexValue() (ber.RawValue, error) {
 	p.pos++ // consume '#'
 	end := len(p.s)
 	if i := strings.IndexAny(p.s[p.pos:], ",+"); i >= 0 {
@@ -583,23 +604,23 @@ func (p *dnParser) parseHexValue(collect bool) (ber.RawValue, error) {
 	}
 	n := end - p.pos
 	if n == 0 {
-		return nil, p.errf("empty hex value at offset %d", p.pos)
+		return nil, p.errAt("empty hex value", p.pos)
 	}
 
 	var buf ber.RawValue
-	if collect && n >= 2 {
+	if !p.validate && n >= 2 {
 		buf = make(ber.RawValue, 0, min(n/2, 64))
 	}
 
 	for p.pos < end {
 		if p.pos+1 >= end {
-			return nil, p.errf("incomplete hex pair at offset %d", p.pos)
+			return nil, p.errAt("incomplete hex pair", p.pos)
 		}
 		b, ok := fromHexPair(p.s[p.pos], p.s[p.pos+1])
 		if !ok {
-			return nil, p.errf("invalid hex pair at offset %d", p.pos)
+			return nil, p.errAt("invalid hex pair", p.pos)
 		}
-		if collect {
+		if !p.validate {
 			buf = append(buf, b)
 		}
 		p.pos += 2
@@ -608,7 +629,7 @@ func (p *dnParser) parseHexValue(collect bool) (ber.RawValue, error) {
 }
 
 // parseStringValue reads an RFC 4514 string attributeValue.
-func (p *dnParser) parseStringValue(collect bool) (string, error) {
+func (p *dnParser) parseStringValue() (string, error) {
 	start := p.pos
 	var buf strings.Builder
 	var lastWasUnescapedSpace bool
@@ -624,7 +645,7 @@ func (p *dnParser) parseStringValue(collect bool) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			if collect {
+			if !p.validate {
 				if buf.Len() == 0 {
 					buf.Grow(escPos - start + 8)
 					buf.WriteString(p.s[start:escPos])
@@ -635,20 +656,20 @@ func (p *dnParser) parseStringValue(collect bool) (string, error) {
 		case c >= 0x80:
 			r, size := utf8.DecodeRuneInString(p.s[p.pos:])
 			if r == utf8.RuneError && size == 1 {
-				return "", p.errf("invalid UTF-8 at offset %d", p.pos)
+				return "", p.errAt("invalid UTF-8", p.pos)
 			}
-			if collect && buf.Len() > 0 {
+			if !p.validate && buf.Len() > 0 {
 				buf.WriteString(p.s[p.pos : p.pos+size])
 			}
 			p.pos += size
 			lastWasUnescapedSpace = false
 		case c == 0x00 || c == '"' || c == ';' || c == '<' || c == '>':
-			return "", p.errf("unescaped %q at offset %d", c, p.pos)
+			return "", p.errByteAt("unescaped", c, p.pos)
 		case p.pos == start && c == ' ':
-			return "", p.errf("unescaped leading space at offset %d", p.pos)
+			return "", p.errAt("unescaped leading space", p.pos)
 		default:
 			lastWasUnescapedSpace = c == ' '
-			if collect && buf.Len() > 0 {
+			if !p.validate && buf.Len() > 0 {
 				buf.WriteByte(c)
 			}
 			p.pos++
@@ -657,9 +678,9 @@ func (p *dnParser) parseStringValue(collect bool) (string, error) {
 
 done:
 	if lastWasUnescapedSpace {
-		return "", p.errf("unescaped trailing space at offset %d", p.pos-1)
+		return "", p.errAt("unescaped trailing space", p.pos-1)
 	}
-	if !collect {
+	if p.validate {
 		return "", nil
 	}
 	if buf.Len() > 0 {
@@ -673,7 +694,7 @@ func (p *dnParser) parseEscape() (byte, error) {
 	escPos := p.pos
 	p.pos++
 	if p.pos >= len(p.s) {
-		return 0, p.errf("incomplete escape at offset %d", escPos)
+		return 0, p.errAt("incomplete escape", escPos)
 	}
 	esc := p.s[p.pos]
 	switch esc {
@@ -682,11 +703,11 @@ func (p *dnParser) parseEscape() (byte, error) {
 		return esc, nil
 	}
 	if p.pos+1 >= len(p.s) {
-		return 0, p.errf("invalid escape at offset %d", escPos)
+		return 0, p.errAt("invalid escape", escPos)
 	}
 	b, ok := fromHexPair(esc, p.s[p.pos+1])
 	if !ok {
-		return 0, p.errf("invalid escape at offset %d", escPos)
+		return 0, p.errAt("invalid escape", escPos)
 	}
 	p.pos += 2
 	return b, nil

@@ -123,6 +123,9 @@ const defaultShutdownWriteTimeout = 5 * time.Second
 // completed under [Limits.ReadTimeout] before the session is initialized.
 // Custom TLS wrappers without HandshakeContext must complete the handshake
 // before returning from Accept.
+//
+// Malformed messages, message ID 0, and duplicate in-flight message IDs
+// automatically disconnect the session with a [ResultProtocolError].
 type Server struct {
 	// Addr optionally specifies the TCP address for the server to listen on, in
 	// the form "host:port". If empty, ":389" is used by [Server.ListenAndServe]
@@ -177,8 +180,8 @@ type Server struct {
 	// SessionContext must return a non-nil context.
 	SessionContext func(ctx context.Context, s *Session) context.Context
 
-	// ErrorLog specifies an optional logger for server errors and recovered
-	// handler panics. If nil, [slog.Default] is used.
+	// ErrorLog specifies an optional logger for server errors, failed TLS
+	// handshakes, and recovered handler panics. If nil, [slog.Default] is used.
 	ErrorLog *slog.Logger
 
 	inShutdown atomic.Bool

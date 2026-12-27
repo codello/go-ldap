@@ -1,7 +1,6 @@
 package ldap_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -26,10 +25,9 @@ func TestProtocolDefaults_NonRequestDisconnects(t *testing.T) {
 				Op: &ldap.BindResponse{Code: ldap.ResultSuccess},
 			})
 		},
-		"UnknownOp": func(t *testing.T, raw net.Conn) {
-			t.Helper()
+		"UnknownOp": func(_ *testing.T, raw net.Conn) {
 			// LDAPMessage { messageID 1, [APPLICATION 29] "" } decodes with Op == nil.
-			_, _ = raw.Write(mustHex(t, "30 05 02 01 01 5d 00"))
+			_, _ = raw.Write([]byte{0x30, 0x05, 0x02, 0x01, 0x01, 0x5d, 0x00})
 		},
 	}
 
@@ -109,7 +107,7 @@ func TestProtocolDefaults_Unbind(t *testing.T) {
 	if err := <-unbindCtxErr; err != nil {
 		t.Fatalf("ctx.Err() inside Unbind handler = %v, want nil", err)
 	}
-	if _, err := c.ReadMessage(); err != io.EOF {
+	if _, err := c.ReadMessage(); !errors.Is(err, io.EOF) {
 		t.Fatalf("ReadMessage after Unbind error = %v, want io.EOF", err)
 	}
 }
@@ -118,20 +116,44 @@ func TestProtocolDefaults_Bind(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
-		version          int
+		sendBind         func(t *testing.T, c *ldap.Conn)
 		wantCode         ldap.ResultCode
 		wantNextCalled   bool
 		wantFinalAuthzID ldap.AuthzID
 	}{
 		"Version3ResetsAndDelegates": {
-			version:          3,
+			sendBind: func(t *testing.T, c *ldap.Conn) {
+				t.Helper()
+				mustWrite(t, c, ldap.Message{
+					ID: 3,
+					Op: &ldap.BindRequest{Version: 3, Name: "cn=bob", Authentication: &ldap.SimpleAuth{}},
+				})
+			},
 			wantCode:         ldap.ResultSuccess,
 			wantNextCalled:   true,
 			wantFinalAuthzID: ldap.DNAuthzID(ldap.MustParseDN("cn=bob")),
 		},
 		"NonVersion3RejectsAndResets": {
-			version:          2,
+			sendBind: func(t *testing.T, c *ldap.Conn) {
+				t.Helper()
+				mustWrite(t, c, ldap.Message{
+					ID: 3,
+					Op: &ldap.BindRequest{Version: 2, Name: "cn=bob", Authentication: &ldap.SimpleAuth{}},
+				})
+			},
 			wantCode:         ldap.ResultProtocolError,
+			wantNextCalled:   false,
+			wantFinalAuthzID: ldap.AuthzID{},
+		},
+		"UnknownAuthMethodRejectsAndResets": {
+			sendBind: func(t *testing.T, c *ldap.Conn) {
+				t.Helper()
+				// BindRequest with version 3, empty DN, and unknown auth choice [7] "".
+				if _, err := c.NetConn().Write([]byte{0x30, 0x0c, 0x02, 0x01, 0x03, 0x60, 0x07, 0x02, 0x01, 0x03, 0x04, 0x00, 0x87, 0x00}); err != nil {
+					t.Fatalf("Write() error = %v", err)
+				}
+			},
+			wantCode:         ldap.ResultAuthMethodNotSupported,
 			wantNextCalled:   false,
 			wantFinalAuthzID: ldap.AuthzID{},
 		},
@@ -187,10 +209,8 @@ func TestProtocolDefaults_Bind(t *testing.T) {
 			<-searchStarted
 
 			// Send the Bind under test.
-			resp := roundTrip(t, c, ldap.Message{
-				ID: 3,
-				Op: &ldap.BindRequest{Version: tc.version, Name: "cn=bob", Authentication: &ldap.SimpleAuth{}},
-			})
+			tc.sendBind(t, c)
+			resp := mustRead(t, c)
 			br, ok := resp.Op.(*ldap.BindResponse)
 			if !ok || br.Code != tc.wantCode {
 				t.Fatalf("Bind response = %#v, want code %v", resp.Op, tc.wantCode)
@@ -217,58 +237,6 @@ func TestProtocolDefaults_Bind(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("UnknownAuthMethod", func(t *testing.T) {
-		t.Parallel()
-
-		var nextCalled atomic.Bool
-		finalAuthz := make(chan ldap.AuthzID, 1)
-		srv := &ldap.Server{
-			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
-				sess := ldap.SessionFromContext(ctx)
-				switch msg.Op.(type) {
-				case *ldap.BindRequest:
-					if msg.ID == 1 {
-						sess.SetAuthzID(ldap.DNAuthzID(ldap.MustParseDN("cn=alice")))
-						_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
-						return
-					}
-					nextCalled.Store(true)
-				case *ldap.DelRequest:
-					finalAuthz <- sess.AuthzID()
-					_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
-				}
-			}),
-		}
-		ln := startServer(t, srv)
-		raw := ln.Dial()
-		defer raw.Close()
-		c := ldap.NewConn(raw)
-
-		roundTrip(t, c, ldap.Message{
-			ID: 1,
-			Op: &ldap.BindRequest{Version: 3, Name: "cn=alice", Authentication: &ldap.SimpleAuth{}},
-		})
-
-		// BindRequest with version 3, empty DN, and unknown auth choice [7] "".
-		if _, err := raw.Write(mustHex(t, "30 0c 02 01 03 60 07 02 01 03 04 00 87 00")); err != nil {
-			t.Fatalf("raw.Write() error = %v", err)
-		}
-		resp := mustRead(t, c)
-		br, ok := resp.Op.(*ldap.BindResponse)
-		if !ok || br.Code != ldap.ResultAuthMethodNotSupported {
-			t.Fatalf("Bind response = %#v, want ResultAuthMethodNotSupported", resp.Op)
-		}
-		if nextCalled.Load() {
-			t.Fatal("next handler called for unknown authentication choice")
-		}
-
-		// Prior identity must be reset to anonymous.
-		roundTrip(t, c, ldap.Message{ID: 4, Op: &ldap.DelRequest{Entry: "cn=x"}})
-		if got := <-finalAuthz; !got.IsAnonymous() {
-			t.Fatalf("AuthzID after rejected Bind = %q, want anonymous", got)
-		}
-	})
 }
 
 func TestProtocolDefaults_StartTLS(t *testing.T) {
@@ -276,7 +244,6 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 
 	cert := mustSelfSignedCert(t)
 	serverTLS := &tls.Config{Certificates: []tls.Certificate{cert}}
-	clientTLS := &tls.Config{InsecureSkipVerify: true}
 
 	rejected := map[string]struct {
 		tlsCfg   *tls.Config
@@ -347,12 +314,7 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 			if tc.preTLS {
 				ln := newPipeListener()
 				serveBackground(t, srv, func() { _ = srv.ServeTLS(ln, "", "") })
-				tcConn := tls.Client(ln.Dial(), clientTLS)
-				if err := tcConn.HandshakeContext(t.Context()); err != nil {
-					t.Fatalf("client HandshakeContext() error = %v", err)
-				}
-				c = ldap.NewConn(tcConn)
-				t.Cleanup(func() { _ = c.Close() })
+				c = dialTLSServer(t, ln)
 			} else {
 				c = dialServer(t, startServer(t, srv))
 			}
@@ -402,13 +364,7 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 			t.Fatalf("StartTLS response = %#v, want ResultSuccess with OIDStartTLS", resp.Op)
 		}
 
-		if err := c.Upgrade(func(nc net.Conn) (net.Conn, error) {
-			tc := tls.Client(nc, clientTLS)
-			return tc, tc.HandshakeContext(t.Context())
-		}); err != nil {
-			t.Fatalf("client Upgrade() error = %v", err)
-		}
-
+		upgradeClientTLS(t, c)
 		roundTrip(t, c, ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=x"}})
 		if !<-tlsActive {
 			t.Fatal("TLSConnectionState was false after StartTLS")
@@ -418,10 +374,10 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 	t.Run("HandshakeFailureClosesSession", func(t *testing.T) {
 		t.Parallel()
 
-		var logBuf bytes.Buffer
+		logger, logBuf := newTestLogger()
 		srv := &ldap.Server{
 			TLSConfig: serverTLS.Clone(),
-			ErrorLog:  slog.New(slog.NewTextHandler(&logBuf, nil)),
+			ErrorLog:  logger,
 		}
 		c := dialServer(t, startServer(t, srv))
 
@@ -431,7 +387,7 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 		})
 
 		_, _ = c.NetConn().Write([]byte("not a TLS ClientHello\r\n"))
-		if _, err := c.ReadMessage(); err != io.EOF {
+		if _, err := c.ReadMessage(); !errors.Is(err, io.EOF) {
 			t.Fatalf("ReadMessage after failed StartTLS handshake = %v, want io.EOF", err)
 		}
 		if err := srv.Shutdown(t.Context()); err != nil {
@@ -485,7 +441,7 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 		if er, ok := resp.Op.(*ldap.ExtendedResponse); !ok || er.Code != ldap.ResultSuccess {
 			t.Fatalf("StartTLS response = %#v, want ResultSuccess", resp.Op)
 		}
-		if _, err := c.ReadMessage(); err != io.EOF {
+		if _, err := c.ReadMessage(); !errors.Is(err, io.EOF) {
 			t.Fatalf("ReadMessage after pipelined plaintext = %v, want io.EOF", err)
 		}
 		if err := srv.Shutdown(t.Context()); err != nil {
@@ -497,7 +453,7 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 	})
 }
 
-func TestProtocolDefaults_DisableAndReorder(t *testing.T) {
+func TestProtocolDefaults_Middleware(t *testing.T) {
 	t.Parallel()
 
 	seenOuter := make(chan ldap.MessageID, 4)

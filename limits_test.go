@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -55,47 +54,63 @@ func TestDefaultLimits(t *testing.T) {
 	}
 }
 
-func TestLimits_MaxMessageSize(t *testing.T) {
+func TestLimits_ZeroSelectsDefault(t *testing.T) {
 	t.Parallel()
 
-	srv := &ldap.Server{
-		SessionLimits: func(s *ldap.Session) ldap.Limits {
-			if s.AuthzID().IsAnonymous() {
-				return ldap.Limits{MaxMessageSize: 16}
-			}
-			return ldap.Limits{MaxMessageSize: -1}
-		},
-		Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
-			switch msg.Op.(type) {
-			case *ldap.BindRequest:
-				ldap.SessionFromContext(ctx).SetAuthzID(ldap.UserAuthzID("alice"))
-				_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
-			case *ldap.DelRequest:
-				_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
-			}
-		}),
-	}
-	ln := startServer(t, srv)
+	synctest.Test(t, func(t *testing.T) {
+		srv := &ldap.Server{
+			// Returning zero Limits must fall back to DefaultLimits (positive ReadTimeout).
+			SessionLimits: func(*ldap.Session) ldap.Limits { return ldap.Limits{} },
+		}
+		ln := startServer(t, srv)
+		raw := ln.Dial()
+		defer raw.Close()
+
+		go func() { _, _ = raw.Write([]byte{0x30, 0x0c, 0x02, 0x01}) }()
+		assertDisconnectNotice(t, ldap.NewConn(raw), ldap.ResultUnavailable)
+	})
+}
+
+func TestLimits_MaxMessageSize(t *testing.T) {
+	t.Parallel()
 
 	largeDel := ldap.Message{
 		ID: 2,
 		Op: &ldap.DelRequest{Entry: "cn=this-dn-exceeds-sixteen-bytes,dc=example,dc=com"},
 	}
 
-	// Anonymous oversized message is rejected with Notice of Disconnection.
-	// Write asynchronously because net.Pipe is unbuffered and the server rejects
-	// the header before reading the body.
-	c1 := dialServer(t, ln)
-	go func() { _ = c1.WriteMessage(largeDel) }()
-	assertDisconnectNotice(t, c1, ldap.ResultProtocolError)
+	tests := map[string]struct {
+		limit          int
+		wantDisconnect bool
+	}{
+		"PositiveDisconnects": {limit: 16, wantDisconnect: true},
+		"NegativeDisables":    {limit: -1, wantDisconnect: false},
+	}
 
-	// After authenticating, negative MaxMessageSize disables the limit.
-	c2 := dialServer(t, ln)
-	roundTrip(t, c2, ldap.Message{
-		ID: 1,
-		Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
-	})
-	roundTrip(t, c2, largeDel)
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := &ldap.Server{
+				SessionLimits: func(*ldap.Session) ldap.Limits {
+					return ldap.Limits{MaxMessageSize: tc.limit}
+				},
+				Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, _ ldap.Message) {
+					_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+				}),
+			}
+			c := dialServer(t, startServer(t, srv))
+
+			if tc.wantDisconnect {
+				// Write asynchronously because net.Pipe is unbuffered and the server
+				// rejects the header before reading the body.
+				go func() { _ = c.WriteMessage(largeDel) }()
+				assertDisconnectNotice(t, c, ldap.ResultProtocolError)
+				return
+			}
+			roundTrip(t, c, largeDel)
+		})
+	}
 }
 
 func TestLimits_MaxPending(t *testing.T) {
@@ -262,7 +277,7 @@ func TestLimits_ReadTimeout(t *testing.T) {
 			defer raw.Close()
 
 			// Send only the first few bytes of a message, then stall.
-			go func() { _, _ = raw.Write(mustHex(t, "30 0c 02 01")) }()
+			go func() { _, _ = raw.Write([]byte{0x30, 0x0c, 0x02, 0x01}) }()
 			assertDisconnectNotice(t, ldap.NewConn(raw), ldap.ResultUnavailable)
 		})
 	})
@@ -285,12 +300,12 @@ func TestLimits_ReadTimeout(t *testing.T) {
 			raw := ln.Dial()
 			defer raw.Close()
 
-			// DelRequest{Entry: "cn=a"} with ID 4: "30 09 02 01 04 4a 04 636e3d61".
-			part1 := mustHex(t, "30 09 02 01")
-			part2 := mustHex(t, "04 4a 04 636e3d61")
+			// DelRequest{Entry: "cn=a"} with ID 4.
+			part1 := []byte{0x30, 0x09, 0x02, 0x01}
+			part2 := []byte{0x04, 0x4a, 0x04, 'c', 'n', '=', 'a'}
 			go func() {
 				_, _ = raw.Write(part1)
-				time.Sleep(time.Minute) // exceeds DefaultLimits.ReadTimeout (30s)
+				time.Sleep(time.Minute) // exceeds DefaultLimits.ReadTimeout
 				_, _ = raw.Write(part2)
 			}()
 
@@ -343,7 +358,7 @@ func TestLimits_WriteTimeout(t *testing.T) {
 			c := dialServer(t, startServer(t, srv))
 
 			mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}})
-			// Stall reading longer than DefaultLimits.WriteTimeout (30s).
+			// Stall reading longer than DefaultLimits.WriteTimeout.
 			time.Sleep(time.Minute)
 			mustRead(t, c)
 
@@ -351,62 +366,5 @@ func TestLimits_WriteTimeout(t *testing.T) {
 				t.Fatalf("WriteResponse() error = %v, want nil", err)
 			}
 		})
-	})
-}
-
-func TestLimits_DynamicUpdateAfterAsyncHandler(t *testing.T) {
-	t.Parallel()
-
-	synctest.Test(t, func(t *testing.T) {
-		var maxSize atomic.Int64
-		maxSize.Store(32)
-		var idleNs atomic.Int64
-
-		updateReady := make(chan struct{})
-		releaseUpdate := make(chan struct{})
-
-		srv := &ldap.Server{
-			SessionLimits: func(*ldap.Session) ldap.Limits {
-				return ldap.Limits{
-					MaxMessageSize: int(maxSize.Load()),
-					IdleTimeout:    time.Duration(idleNs.Load()),
-				}
-			},
-			Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, msg ldap.Message) {
-				switch msg.Op.(type) {
-				case *ldap.ModifyRequest:
-					updateReady <- struct{}{}
-					<-releaseUpdate
-					maxSize.Store(4096)
-					_ = w.WriteResponse(&ldap.ModifyResponse{Code: ldap.ResultSuccess})
-				case *ldap.DelRequest:
-					updateReady <- struct{}{}
-					<-releaseUpdate
-					idleNs.Store(int64(5 * time.Second))
-					_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
-				}
-			}),
-		}
-		c := dialServer(t, startServer(t, srv))
-
-		// Wait until the read loop is blocked waiting for the next message before raising MaxMessageSize.
-		mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.ModifyRequest{Object: "cn=config"}})
-		<-updateReady
-		synctest.Wait()
-		releaseUpdate <- struct{}{}
-		mustRead(t, c)
-
-		// Next message immediately uses the raised MaxMessageSize.
-		mustWrite(t, c, ldap.Message{
-			ID: 2,
-			Op: &ldap.DelRequest{Entry: "cn=this-dn-exceeds-thirty-two-bytes,dc=example,dc=com"},
-		})
-		<-updateReady
-		synctest.Wait()
-		releaseUpdate <- struct{}{}
-		mustRead(t, c)
-
-		// Newly enabled IdleTimeout takes effect once the async Del finishes.
-		assertDisconnectNotice(t, c, ldap.ResultUnavailable)
 	})
 }

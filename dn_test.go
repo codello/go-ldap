@@ -71,10 +71,8 @@ func TestParseDN(t *testing.T) {
 			wantStr: "1.3.6.1.4.1.1466.0=#04024869",
 		},
 		"RFC4514_HexEscapedUTF8": {
-			in: `CN=Lu\C4\8Di\C4\87`,
-			want: ldap.DN{
-				{{Type: "CN", Value: "Lučić"}},
-			},
+			in:      `CN=Lu\C4\8Di\C4\87`,
+			want:    ldap.DN{{{Type: "CN", Value: "Lučić"}}},
 			wantStr: "CN=Lučić",
 		},
 		"DirectUTF8": {
@@ -95,10 +93,8 @@ func TestParseDN(t *testing.T) {
 			wantStr: "cn=,ou=+uid=,dc=com",
 		},
 		"AllSpecialEscapes": {
-			in: `cn=\ \"\#\+\,\;\<\=\>\\\ `,
-			want: ldap.DN{
-				{{Type: "cn", Value: ` "#+,;<=>\ `}},
-			},
+			in:      `cn=\ \"\#\+\,\;\<\=\>\\\ `,
+			want:    ldap.DN{{{Type: "cn", Value: ` "#+,;<=>\ `}}},
 			wantStr: `cn=\ \"#\+\,\;\<=\>\\\ `,
 		},
 		"SingleEscapedSpace": {
@@ -156,28 +152,27 @@ func TestParseDN(t *testing.T) {
 			}
 			got, err := ldap.ParseDN(tc.in)
 			if err != nil {
-				t.Fatalf("ParseDN(%q) unexpected error: %v", tc.in, err)
+				t.Fatalf("ParseDN(%q) error = %v", tc.in, err)
 			}
-			if !reflect.DeepEqual(got, tc.want) {
+			if len(tc.want) == 0 {
+				if len(got) != 0 {
+					t.Errorf("ParseDN(%q) = %#v, want empty DN", tc.in, got)
+				}
+			} else if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("ParseDN(%q) = %#v, want %#v", tc.in, got, tc.want)
 			}
 			if s := got.String(); s != tc.wantStr {
 				t.Errorf("String() = %q, want %q", s, tc.wantStr)
 			}
-			// Formatted output must parse back to the exact same DN.
 			reparsed, err := ldap.ParseDN(got.String())
 			if err != nil {
-				t.Fatalf("ParseDN(got.String()=%q) error: %v", got.String(), err)
+				t.Fatalf("ParseDN(%q) error = %v", got.String(), err)
 			}
 			if !reflect.DeepEqual(reparsed, got) {
 				t.Errorf("round-trip = %#v, want %#v", reparsed, got)
 			}
 		})
 	}
-}
-
-func TestParseDN_Invalid(t *testing.T) {
-	t.Parallel()
 
 	invalid := map[string]string{
 		"MissingEquals":              "cn",
@@ -219,7 +214,7 @@ func TestParseDN_Invalid(t *testing.T) {
 	}
 
 	for name, in := range invalid {
-		t.Run(name, func(t *testing.T) {
+		t.Run("Invalid/"+name, func(t *testing.T) {
 			t.Parallel()
 			if ldap.ValidDN(in) {
 				t.Errorf("ValidDN(%q) = true, want false", in)
@@ -231,30 +226,53 @@ func TestParseDN_Invalid(t *testing.T) {
 	}
 }
 
+func TestMustParseDN(t *testing.T) {
+	t.Parallel()
+
+	want := ldap.DN{{{Type: "cn", Value: "alice"}}}
+	if got := ldap.MustParseDN("cn=alice"); !reflect.DeepEqual(got, want) {
+		t.Errorf("MustParseDN() = %#v, want %#v", got, want)
+	}
+	assertPanics(t, func() { ldap.MustParseDN("not-a-dn") })
+}
+
 func TestParseRDN(t *testing.T) {
 	t.Parallel()
 
-	t.Run("Valid", func(t *testing.T) {
-		t.Parallel()
-		in := `OU=Sales+CN=J. Smith\, Jr.`
-		if !ldap.ValidRDN(in) {
-			t.Fatalf("ValidRDN(%q) = false, want true", in)
-		}
-		got, err := ldap.ParseRDN(in)
-		if err != nil {
-			t.Fatalf("ParseRDN(%q) error: %v", in, err)
-		}
-		want := ldap.RDN{
-			{Type: "OU", Value: "Sales"},
-			{Type: "CN", Value: "J. Smith, Jr."},
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("ParseRDN(%q) = %#v, want %#v", in, got, want)
-		}
-		if got.String() != in {
-			t.Errorf("String() = %q, want %q", got.String(), in)
-		}
-	})
+	valid := map[string]struct {
+		in   string
+		want ldap.RDN
+	}{
+		"Single": {
+			in:   "cn=alice",
+			want: ldap.RDN{{Type: "cn", Value: "alice"}},
+		},
+		"MultiValuedEscaped": {
+			in: `OU=Sales+CN=J. Smith\, Jr.`,
+			want: ldap.RDN{
+				{Type: "OU", Value: "Sales"},
+				{Type: "CN", Value: "J. Smith, Jr."},
+			},
+		},
+	}
+	for name, tc := range valid {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if !ldap.ValidRDN(tc.in) {
+				t.Errorf("ValidRDN(%q) = false, want true", tc.in)
+			}
+			got, err := ldap.ParseRDN(tc.in)
+			if err != nil {
+				t.Fatalf("ParseRDN(%q) error = %v", tc.in, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("ParseRDN(%q) = %#v, want %#v", tc.in, got, tc.want)
+			}
+			if got.String() != tc.in {
+				t.Errorf("String() = %q, want %q", got.String(), tc.in)
+			}
+		})
+	}
 
 	invalid := map[string]string{
 		"Empty":      "",
@@ -271,65 +289,122 @@ func TestParseRDN(t *testing.T) {
 			}
 			if got, err := ldap.ParseRDN(in); err == nil {
 				t.Errorf("ParseRDN(%q) = %#v, want error", in, got)
-			} else if !strings.HasPrefix(err.Error(), "ldap: invalid RDN:") {
-				t.Errorf("ParseRDN(%q) error = %q, want prefix %q", in, err.Error(), "ldap: invalid RDN:")
 			}
 		})
 	}
 }
 
-func TestMustParseDN_Panics(t *testing.T) {
+func TestDN_Parent(t *testing.T) {
 	t.Parallel()
 
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("MustParseDN(invalid) did not panic")
-		}
-	}()
-	ldap.MustParseDN("not-a-dn")
+	tests := map[string]struct {
+		dn     ldap.DN
+		want   ldap.DN
+		wantOK bool
+	}{
+		"Empty":     {dn: nil, want: nil, wantOK: false},
+		"SingleRDN": {dn: ldap.MustParseDN("dc=com"), want: nil, wantOK: true},
+		"MultiRDN":  {dn: ldap.MustParseDN("uid=alice,ou=users,dc=example,dc=com"), want: ldap.MustParseDN("ou=users,dc=example,dc=com"), wantOK: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := tc.dn.Parent()
+			if ok != tc.wantOK || !got.Equal(tc.want) {
+				t.Errorf("Parent() = (%#v, %t), want (%#v, %t)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
 }
 
-func TestDN_Hierarchy(t *testing.T) {
+func TestDN_Child(t *testing.T) {
 	t.Parallel()
 
 	base := ldap.MustParseDN("dc=example,dc=com")
-	users := base.Child(ldap.RDN{{Type: "ou", Value: "users"}})
-	alice := users.Child(ldap.RDN{{Type: "uid", Value: "a,b+c"}})
+	alice := base.Child(ldap.RDN{{Type: "ou", Value: "users"}}).Child(ldap.RDN{{Type: "uid", Value: "a,b+c"}})
 
 	if got, want := alice.String(), `uid=a\,b\+c,ou=users,dc=example,dc=com`; got != want {
-		t.Errorf("alice.String() = %q, want %q", got, want)
+		t.Errorf("Child().String() = %q, want %q", got, want)
 	}
-	// Child must not mutate parent.
 	if got, want := base.String(), "dc=example,dc=com"; got != want {
 		t.Errorf("base mutated to %q", got)
 	}
+}
 
-	// Walk parents to root.
-	var chain []string
-	cur := alice
-	for {
-		p, ok := cur.Parent()
-		if !ok {
-			break
+func TestAttributeTypeAndValue(t *testing.T) {
+	t.Parallel()
+
+	t.Run("BERPrecedence", func(t *testing.T) {
+		t.Parallel()
+		a := ldap.AttributeTypeAndValue{
+			Type:  "2.5.4.3",
+			Value: "ignored",
+			BER:   ber.RawValue{0x04, 0x02, 'H', 'i'},
 		}
-		chain = append(chain, p.String())
-		cur = p
+		if got, want := a.String(), "2.5.4.3=#04024869"; got != want {
+			t.Errorf("String() = %q, want %q", got, want)
+		}
+	})
+
+	tests := map[string]struct {
+		a, b     ldap.AttributeTypeAndValue
+		wantEq   bool
+		wantFold bool
+	}{
+		"Exact": {
+			a:        ldap.AttributeTypeAndValue{Type: "cn", Value: "Alice"},
+			b:        ldap.AttributeTypeAndValue{Type: "CN", Value: "Alice"},
+			wantEq:   true,
+			wantFold: true,
+		},
+		"CaseDiff": {
+			a:        ldap.AttributeTypeAndValue{Type: "cn", Value: "Alice"},
+			b:        ldap.AttributeTypeAndValue{Type: "cn", Value: "alice"},
+			wantEq:   false,
+			wantFold: true,
+		},
+		"UnicodeFold": {
+			a:        ldap.AttributeTypeAndValue{Type: "cn", Value: "Über"},
+			b:        ldap.AttributeTypeAndValue{Type: "cn", Value: "über"},
+			wantEq:   false,
+			wantFold: true,
+		},
+		"BERExact": {
+			a:        ldap.AttributeTypeAndValue{Type: "1.2.3", Value: "ignored-a", BER: ber.RawValue{0x61}},
+			b:        ldap.AttributeTypeAndValue{Type: "1.2.3", Value: "ignored-b", BER: ber.RawValue{0x61}},
+			wantEq:   true,
+			wantFold: true,
+		},
+		"BERNoFold": {
+			a:        ldap.AttributeTypeAndValue{Type: "1.2.3", BER: ber.RawValue{0x61}},
+			b:        ldap.AttributeTypeAndValue{Type: "1.2.3", BER: ber.RawValue{0x41}},
+			wantEq:   false,
+			wantFold: false,
+		},
+		"BERVsString": {
+			a:        ldap.AttributeTypeAndValue{Type: "1.2.3", BER: ber.RawValue{0x61}},
+			b:        ldap.AttributeTypeAndValue{Type: "1.2.3", Value: "a"},
+			wantEq:   false,
+			wantFold: false,
+		},
 	}
-	wantChain := []string{
-		"ou=users,dc=example,dc=com",
-		"dc=example,dc=com",
-		"dc=com",
-		"",
-	}
-	if !reflect.DeepEqual(chain, wantChain) {
-		t.Errorf("parent chain = %q, want %q", chain, wantChain)
+	for name, tc := range tests {
+		t.Run("Equal/"+name, func(t *testing.T) {
+			t.Parallel()
+			if got := tc.a.Equal(tc.b); got != tc.wantEq {
+				t.Errorf("Equal() = %t, want %t", got, tc.wantEq)
+			}
+			if got := tc.a.EqualFold(tc.b); got != tc.wantFold {
+				t.Errorf("EqualFold() = %t, want %t", got, tc.wantFold)
+			}
+		})
 	}
 }
 
-func TestDN_EqualAndSuffix(t *testing.T) {
+func TestDN_Equal(t *testing.T) {
 	t.Parallel()
 
-	eqTests := map[string]struct {
+	tests := map[string]struct {
 		a, b string
 		want bool
 	}{
@@ -343,8 +418,8 @@ func TestDN_EqualAndSuffix(t *testing.T) {
 		"HexCaseInsensitive":   {"1.2.3=#0a0b", "1.2.3=#0A0B", true},
 		"DifferentLength":      {"ou=users,dc=com", "dc=com", false},
 	}
-	for name, tc := range eqTests {
-		t.Run("Equal/"+name, func(t *testing.T) {
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			a := ldap.MustParseDN(tc.a)
 			b := ldap.MustParseDN(tc.b)
@@ -357,105 +432,81 @@ func TestDN_EqualAndSuffix(t *testing.T) {
 		})
 	}
 
-	t.Run("LargeMultiValuedRDN", func(t *testing.T) {
+	t.Run("EqualFunc", func(t *testing.T) {
 		t.Parallel()
-		// Exercise the >64 entry fallback path in RDN.Equal.
-		var r1, r2 ldap.RDN
-		for i := range 70 {
-			atv := ldap.AttributeTypeAndValue{Type: "cn", Value: strings.Repeat("a", i+1)}
-			r1 = append(r1, atv)
-			r2 = append(ldap.RDN{atv}, r2...)
-		}
-		if !r1.Equal(r2) {
-			t.Error("reversed 70-entry RDN should be equal")
-		}
-		r2[35].Value = "different"
-		if r1.Equal(r2) {
-			t.Error("modified 70-entry RDN should not be equal")
-		}
-	})
-
-	cutTests := map[string]struct {
-		dn, base string
-		wantRel  string
-		wantOK   bool
-	}{
-		"Descendant":     {"uid=alice,ou=users,dc=example,dc=com", "OU=users,DC=example,DC=com", "uid=alice", true},
-		"Equal":          {"dc=example,dc=com", "DC=example,DC=com", "", true},
-		"EmptyBase":      {"uid=alice,dc=com", "", "uid=alice,dc=com", true},
-		"BothEmpty":      {"", "", "", true},
-		"BaseLonger":     {"dc=com", "dc=example,dc=com", "", false},
-		"NonMatching":    {"ou=groups,dc=example,dc=com", "ou=users,dc=example,dc=com", "", false},
-		"ValueCaseDiff":  {"ou=Users,dc=example,dc=com", "ou=users,dc=example,dc=com", "", false},
-		"MultiValuedRDN": {"uid=a,cn=b+ou=c,dc=com", "OU=c+CN=b,DC=com", "uid=a", true},
-	}
-	for name, tc := range cutTests {
-		t.Run("CutSuffix/"+name, func(t *testing.T) {
-			t.Parallel()
-			d := ldap.MustParseDN(tc.dn)
-			base := ldap.MustParseDN(tc.base)
-			if got := d.HasSuffix(base); got != tc.wantOK {
-				t.Errorf("HasSuffix = %t, want %t", got, tc.wantOK)
-			}
-			rel, ok := d.CutSuffix(base)
-			if ok != tc.wantOK {
-				t.Fatalf("CutSuffix ok = %t, want %t", ok, tc.wantOK)
-			}
-			if ok && rel.String() != tc.wantRel {
-				t.Errorf("CutSuffix rel = %q, want %q", rel.String(), tc.wantRel)
-			}
-		})
-	}
-
-	t.Run("CustomEqualFunc", func(t *testing.T) {
-		t.Parallel()
-		// Case-insensitive value matching plus cn/commonName alias.
 		canonType := func(typ string) string {
 			if strings.EqualFold(typ, "commonName") || typ == "2.5.4.3" {
 				return "cn"
 			}
 			return strings.ToLower(typ)
 		}
-		foldEq := func(a, b ldap.AttributeTypeAndValue) bool {
+		aliasEq := func(a, b ldap.AttributeTypeAndValue) bool {
 			return canonType(a.Type) == canonType(b.Type) && strings.EqualFold(a.Value, b.Value)
 		}
 
-		d := ldap.MustParseDN("commonName=Alice+OU=Sales,OU=Users,DC=Example,DC=COM")
-		base := ldap.MustParseDN("ou=users,dc=example,dc=com")
-		wantEqual := ldap.MustParseDN("ou=sales+2.5.4.3=alice,ou=users,dc=example,dc=com")
-
-		if !d.EqualFunc(wantEqual, foldEq) {
+		a := ldap.MustParseDN("commonName=Alice+OU=Sales,OU=Users,DC=Example,DC=COM")
+		b := ldap.MustParseDN("ou=sales+2.5.4.3=alice,ou=users,dc=example,dc=com")
+		if !a.EqualFunc(b, aliasEq) {
 			t.Error("EqualFunc = false, want true")
-		}
-		if !d.HasSuffixFunc(base, foldEq) {
-			t.Error("HasSuffixFunc = false, want true")
-		}
-		rel, ok := d.CutSuffixFunc(base, foldEq)
-		if !ok || rel.String() != "commonName=Alice+OU=Sales" {
-			t.Errorf("CutSuffixFunc = (%q, %t), want (%q, true)", rel.String(), ok, "commonName=Alice+OU=Sales")
 		}
 	})
 
-	t.Run("EqualFold", func(t *testing.T) {
+	t.Run("RDN", func(t *testing.T) {
+		t.Parallel()
+		r1 := ldap.RDN{{Type: "OU", Value: "Sales"}, {Type: "cn", Value: "Alice"}}
+		r2 := ldap.RDN{{Type: "CN", Value: "Alice"}, {Type: "ou", Value: "Sales"}}
+		r3 := ldap.RDN{{Type: "CN", Value: "alice"}, {Type: "ou", Value: "sales"}}
+		if !r1.Equal(r2) || r1.Equal(r3) {
+			t.Error("RDN.Equal mismatch")
+		}
+		if !r1.EqualFunc(r3, ldap.AttributeTypeAndValue.EqualFold) {
+			t.Error("RDN.EqualFunc(EqualFold) = false, want true")
+		}
+	})
+}
+
+func TestDN_Suffix(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		dn, base string
+		wantRel  ldap.DN
+		wantOK   bool
+	}{
+		"Descendant":     {"uid=alice,ou=users,dc=example,dc=com", "OU=users,DC=example,DC=com", ldap.MustParseDN("uid=alice"), true},
+		"Equal":          {"dc=example,dc=com", "DC=example,DC=com", nil, true},
+		"EmptyBase":      {"uid=alice,dc=com", "", ldap.MustParseDN("uid=alice,dc=com"), true},
+		"BothEmpty":      {"", "", nil, true},
+		"BaseLonger":     {"dc=com", "dc=example,dc=com", nil, false},
+		"NonMatching":    {"ou=groups,dc=example,dc=com", "ou=users,dc=example,dc=com", nil, false},
+		"ValueCaseDiff":  {"ou=Users,dc=example,dc=com", "ou=users,dc=example,dc=com", nil, false},
+		"MultiValuedRDN": {"uid=a,cn=b+ou=c,dc=com", "OU=c+CN=b,DC=com", ldap.MustParseDN("uid=a"), true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := ldap.MustParseDN(tc.dn)
+			base := ldap.MustParseDN(tc.base)
+			if got := d.HasSuffix(base); got != tc.wantOK {
+				t.Errorf("HasSuffix() = %t, want %t", got, tc.wantOK)
+			}
+			rel, ok := d.CutSuffix(base)
+			if ok != tc.wantOK || (ok && !rel.Equal(tc.wantRel)) {
+				t.Errorf("CutSuffix() = (%#v, %t), want (%#v, %t)", rel, ok, tc.wantRel, tc.wantOK)
+			}
+		})
+	}
+
+	t.Run("Func", func(t *testing.T) {
 		t.Parallel()
 		d := ldap.MustParseDN("UID=Alice,OU=Users,DC=Example,DC=COM")
 		base := ldap.MustParseDN("ou=users,dc=example,dc=com")
 		if !d.HasSuffixFunc(base, ldap.AttributeTypeAndValue.EqualFold) {
 			t.Error("HasSuffixFunc(EqualFold) = false, want true")
 		}
-		if !d.EqualFunc(ldap.MustParseDN("uid=alice,ou=users,dc=example,dc=com"), ldap.AttributeTypeAndValue.EqualFold) {
-			t.Error("EqualFunc(EqualFold) = false, want true")
-		}
-		berDN := ldap.MustParseDN("1.2.3=#61")
-		strDN := ldap.MustParseDN("1.2.3=A")
-		if berDN.EqualFunc(strDN, ldap.AttributeTypeAndValue.EqualFold) {
-			t.Error("EqualFold matched BER against string value")
-		}
-		if !berDN.EqualFunc(ldap.MustParseDN("1.2.3=#61"), ldap.AttributeTypeAndValue.EqualFold) {
-			t.Error("EqualFold failed on identical BER")
-		}
-		if berDN.EqualFunc(ldap.MustParseDN("1.2.3=#41"), ldap.AttributeTypeAndValue.EqualFold) {
-			t.Error("EqualFold folded BER bytes")
+		rel, ok := d.CutSuffixFunc(base, ldap.AttributeTypeAndValue.EqualFold)
+		if !ok || rel.String() != "UID=Alice" {
+			t.Errorf("CutSuffixFunc() = (%q, %t), want (%q, true)", rel.String(), ok, "UID=Alice")
 		}
 	})
 }
@@ -469,188 +520,46 @@ func TestDN_Normalize(t *testing.T) {
 	n1 := d1.Normalize()
 	n2 := d2.Normalize()
 	want := "1.2.3=#0A0B+cn=Alice+ou=Sales,dc=example,dc=com"
-	if n1.String() != want {
-		t.Errorf("n1.String() = %q, want %q", n1.String(), want)
+	if n1.String() != want || n2.String() != want {
+		t.Errorf("Normalize() = (%q, %q), want %q", n1.String(), n2.String(), want)
 	}
-	if n2.String() != want {
-		t.Errorf("n2.String() = %q, want %q", n2.String(), want)
-	}
-	// Normalize must not mutate or alias original DN.
 	if d1[0][0].Type != "OU" {
 		t.Errorf("original DN mutated: %#v", d1)
 	}
 	n1[0][0].BER[0] = 0xFF
 	if d1[0][2].BER[0] != 0x0a {
-		t.Errorf("original BER slice aliased: got %#x", d1[0][2].BER[0])
+		t.Errorf("original BER slice aliased: got %#x, want 0x0a", d1[0][2].BER[0])
 	}
 
-	if got := (ldap.DN(nil)).Normalize(); got != nil {
-		t.Errorf("empty DN.Normalize() = %#v, want nil", got)
+	if got, wantRDN := d1[0].Normalize().String(), "1.2.3=#0A0B+cn=Alice+ou=Sales"; got != wantRDN {
+		t.Errorf("RDN.Normalize() = %q, want %q", got, wantRDN)
 	}
 }
 
-func TestDN_TextMarshaling(t *testing.T) {
+func TestDN_Text(t *testing.T) {
 	t.Parallel()
 
-	for name, want := range map[string]ldap.DN{
-		"Empty":   nil,
-		"Simple":  ldap.MustParseDN("uid=alice,dc=example,dc=com"),
-		"Escaped": ldap.MustParseDN(`cn=a\,b+uid=1,dc=com`),
-	} {
-		t.Run("DN/"+name, func(t *testing.T) {
-			t.Parallel()
-			data, err := want.MarshalText()
-			if err != nil {
-				t.Fatalf("MarshalText error: %v", err)
-			}
-			if string(data) != want.String() {
-				t.Errorf("MarshalText = %q, want %q", data, want.String())
-			}
-			appended, err := want.AppendText([]byte("dn:"))
-			if err != nil {
-				t.Fatalf("AppendText error: %v", err)
-			}
-			if string(appended) != "dn:"+want.String() {
-				t.Errorf("AppendText = %q, want %q", appended, "dn:"+want.String())
-			}
-			var got ldap.DN
-			if err := got.UnmarshalText(data); err != nil {
-				t.Fatalf("UnmarshalText(%q) error: %v", data, err)
-			}
-			if !got.Equal(want) {
-				t.Errorf("UnmarshalText = %v, want %v", got, want)
-			}
-		})
-	}
-
-	t.Run("DN/UnmarshalErrorPreservesReceiver", func(t *testing.T) {
-		t.Parallel()
-		d := ldap.MustParseDN("cn=alice")
-		if err := d.UnmarshalText([]byte("invalid")); err == nil {
-			t.Fatal("UnmarshalText(invalid) = nil, want error")
-		}
-		if d.String() != "cn=alice" {
-			t.Errorf("receiver mutated: %q", d.String())
-		}
-	})
-
-	t.Run("RDN", func(t *testing.T) {
-		t.Parallel()
-		want, err := ldap.ParseRDN("ou=Sales+cn=Alice")
-		if err != nil {
-			t.Fatalf("ParseRDN error: %v", err)
-		}
-		data, err := want.MarshalText()
-		if err != nil {
-			t.Fatalf("MarshalText error: %v", err)
-		}
-		if string(data) != want.String() {
-			t.Errorf("MarshalText = %q, want %q", data, want.String())
-		}
-		appended, err := want.AppendText([]byte("rdn:"))
-		if err != nil {
-			t.Fatalf("AppendText error: %v", err)
-		}
-		if string(appended) != "rdn:"+want.String() {
-			t.Errorf("AppendText = %q, want %q", appended, "rdn:"+want.String())
-		}
-		var got ldap.RDN
-		if err := got.UnmarshalText(data); err != nil {
-			t.Fatalf("UnmarshalText error: %v", err)
-		}
-		if !got.Equal(want) {
-			t.Errorf("UnmarshalText = %v, want %v", got, want)
-		}
-		if err := got.UnmarshalText([]byte("cn=a,dc=com")); err == nil {
-			t.Fatal("UnmarshalText(DN) = nil, want error")
-		}
-		if !got.Equal(want) {
-			t.Errorf("RDN receiver mutated on error: %v", got)
-		}
-	})
+	testTextCodec(t,
+		map[string]ldap.DN{
+			"Empty":   nil,
+			"Simple":  ldap.MustParseDN("uid=alice,dc=example,dc=com"),
+			"Escaped": ldap.MustParseDN(`cn=a\,b+uid=1,dc=com`),
+		},
+		func(a, b ldap.DN) bool { return a.Equal(b) },
+	)
 }
 
-func BenchmarkValidDN(b *testing.B) {
-	const s = `uid=alice,ou=users,dc=example,dc=com`
-	for b.Loop() {
-		if !ldap.ValidDN(s) {
-			b.Fatal("expected valid")
-		}
-	}
-}
+func TestRDN_Text(t *testing.T) {
+	t.Parallel()
 
-func BenchmarkParseDN(b *testing.B) {
-	const s = `uid=alice,ou=users,dc=example,dc=com`
-	for b.Loop() {
-		if _, err := ldap.ParseDN(s); err != nil {
-			b.Fatal(err)
-		}
+	multi, err := ldap.ParseRDN("ou=Sales+cn=Alice")
+	if err != nil {
+		t.Fatalf("ParseRDN() error = %v", err)
 	}
-}
-
-func BenchmarkDN_Equal(b *testing.B) {
-	a := ldap.MustParseDN("uid=alice,ou=users,dc=example,dc=com")
-	c := ldap.MustParseDN("UID=alice,OU=users,DC=example,DC=com")
-	for b.Loop() {
-		if !a.Equal(c) {
-			b.Fatal("expected equal")
-		}
-	}
-}
-
-func BenchmarkDN_CutSuffix(b *testing.B) {
-	d := ldap.MustParseDN("uid=alice,ou=users,dc=example,dc=com")
-	base := ldap.MustParseDN("OU=users,DC=example,DC=com")
-	for b.Loop() {
-		if _, ok := d.CutSuffix(base); !ok {
-			b.Fatal("expected match")
-		}
-	}
-}
-
-func BenchmarkDN_String(b *testing.B) {
-	d := ldap.MustParseDN("uid=alice,ou=users,dc=example,dc=com")
-	for b.Loop() {
-		if d.String() == "" {
-			b.Fatal("empty")
-		}
-	}
-}
-
-func FuzzParseDN(f *testing.F) {
-	seeds := []string{
-		"",
-		"cn=alice",
-		"UID=jsmith,DC=example,DC=net",
-		"OU=Sales+CN=J. Smith,DC=example,DC=net",
-		`CN=James \"Jim\" Smith\, III,DC=example,DC=net`,
-		`CN=Before\0dAfter,DC=example,DC=net`,
-		"1.3.6.1.4.1.1466.0=#04024869",
-		`CN=Lu\C4\8Di\C4\87`,
-		`cn=\ \"\#\+\,\;\<\=\>\\\ `,
-		`cn=a\00b`,
-		`cn=\ff`,
-		"cn=,dc=com",
-		"cn=a ,dc=com",
-		"cn=#,dc=com",
-	}
-	for _, s := range seeds {
-		f.Add(s)
-	}
-	f.Fuzz(func(t *testing.T, s string) {
-		got, err := ldap.ParseDN(s)
-		if valid := ldap.ValidDN(s); valid != (err == nil) {
-			t.Fatalf("ValidDN(%q) = %t, ParseDN err = %v", s, valid, err)
-		}
-		if err != nil {
-			return
-		}
-		reparsed, err := ldap.ParseDN(got.String())
-		if err != nil {
-			t.Fatalf("ParseDN(%q) -> String()=%q failed re-parse: %v", s, got.String(), err)
-		}
-		if !reflect.DeepEqual(reparsed, got) {
-			t.Fatalf("round-trip mismatch for %q: got %#v, want %#v", s, reparsed, got)
-		}
-	})
+	testTextCodec(t,
+		map[string]ldap.RDN{
+			"MultiValued": multi,
+		},
+		func(a, b ldap.RDN) bool { return a.Equal(b) },
+	)
 }

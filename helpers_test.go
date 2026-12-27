@@ -1,16 +1,19 @@
 package ldap_test
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
+	"encoding"
+	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,13 +21,95 @@ import (
 	"codello.dev/ldap"
 )
 
-func mustHex(t *testing.T, s string) []byte {
-	t.Helper()
-	b, err := hex.DecodeString(strings.ReplaceAll(strings.ReplaceAll(s, " ", ""), "\n", ""))
-	if err != nil {
-		t.Fatalf("invalid hex %q: %v", s, err)
+// benchConn is a non-allocating in-memory net.Conn that reads from r and
+// discards writes. It intentionally does not implement io.ByteReader so
+// tlv.Decoder uses the same buffering path as a real net.Conn.
+type benchConn struct {
+	r bytes.Reader
+}
+
+func (c *benchConn) Read(p []byte) (int, error)     { return c.r.Read(p) }
+func (*benchConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (*benchConn) Close() error                     { return nil }
+func (*benchConn) LocalAddr() net.Addr              { return pipeAddr("bench") }
+func (*benchConn) RemoteAddr() net.Addr             { return pipeAddr("bench") }
+func (*benchConn) SetDeadline(time.Time) error      { return nil }
+func (*benchConn) SetReadDeadline(time.Time) error  { return nil }
+func (*benchConn) SetWriteDeadline(time.Time) error { return nil }
+
+type recordedResponse struct {
+	resp     ldap.Response
+	controls []ldap.Control
+}
+
+type fakeResponseWriter struct {
+	mu      sync.Mutex
+	written []recordedResponse
+	err     error
+}
+
+func (f *fakeResponseWriter) WriteResponse(resp ldap.Response, controls ...ldap.Control) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
 	}
-	return b
+	f.written = append(f.written, recordedResponse{resp: resp, controls: controls})
+	return nil
+}
+
+func newTestLogger() (*slog.Logger, *bytes.Buffer) {
+	var buf bytes.Buffer
+	return slog.New(slog.NewTextHandler(&buf, nil)), &buf
+}
+
+type textValue interface {
+	fmt.Stringer
+	encoding.TextAppender
+	encoding.TextMarshaler
+}
+
+type textPtr[T any] interface {
+	*T
+	encoding.TextUnmarshaler
+}
+
+// testTextCodec verifies MarshalText, AppendText, and UnmarshalText round-trips
+// for values of type T.
+func testTextCodec[T textValue, P textPtr[T]](
+	t *testing.T,
+	cases map[string]T,
+	equal func(a, b T) bool,
+) {
+	t.Helper()
+	for name, want := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			data, err := want.MarshalText()
+			if err != nil {
+				t.Fatalf("MarshalText() error = %v", err)
+			}
+			if string(data) != want.String() {
+				t.Errorf("MarshalText() = %q, want %q", data, want.String())
+			}
+
+			appended, err := want.AppendText([]byte("pre:"))
+			if err != nil {
+				t.Fatalf("AppendText() error = %v", err)
+			}
+			if string(appended) != "pre:"+want.String() {
+				t.Errorf("AppendText() = %q, want %q", appended, "pre:"+want.String())
+			}
+
+			var got T
+			if err := P(&got).UnmarshalText(data); err != nil {
+				t.Fatalf("UnmarshalText(%q) error = %v", data, err)
+			}
+			if !equal(got, want) {
+				t.Errorf("UnmarshalText(%q) = %v, want %v", data, got, want)
+			}
+		})
+	}
 }
 
 func mustSelfSignedCert(t *testing.T) tls.Certificate {
@@ -139,6 +224,32 @@ func dialServer(t *testing.T, ln *pipeListener) *ldap.Conn {
 	return c
 }
 
+func dialTLSServer(t *testing.T, ln *pipeListener) *ldap.Conn {
+	t.Helper()
+	nc := ln.Dial()
+	if nc == nil {
+		t.Fatal("pipeListener.Dial() returned nil (listener closed)")
+	}
+	tc := tls.Client(nc, &tls.Config{InsecureSkipVerify: true})
+	if err := tc.HandshakeContext(t.Context()); err != nil {
+		_ = nc.Close()
+		t.Fatalf("client HandshakeContext() error = %v", err)
+	}
+	c := ldap.NewConn(tc)
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func upgradeClientTLS(t *testing.T, c *ldap.Conn) {
+	t.Helper()
+	if err := c.Upgrade(func(nc net.Conn) (net.Conn, error) {
+		tc := tls.Client(nc, &tls.Config{InsecureSkipVerify: true})
+		return tc, tc.HandshakeContext(t.Context())
+	}); err != nil {
+		t.Fatalf("client Upgrade() error = %v", err)
+	}
+}
+
 func mustWrite(t *testing.T, c *ldap.Conn, msg ldap.Message) {
 	t.Helper()
 	if err := c.WriteMessage(msg); err != nil {
@@ -161,14 +272,15 @@ func roundTrip(t *testing.T, c *ldap.Conn, msg ldap.Message) ldap.Message {
 	return mustRead(t, c)
 }
 
-func assertNoticeOfDisconnection(t *testing.T, msg ldap.Message, wantCode ldap.ResultCode) {
+func assertDisconnectNotice(t *testing.T, c *ldap.Conn, wantCode ldap.ResultCode) {
 	t.Helper()
-	if msg.ID != 0 {
-		t.Fatalf("Notice of Disconnection ID = %d, want 0", msg.ID)
+	notice := mustRead(t, c)
+	if notice.ID != 0 {
+		t.Fatalf("Notice of Disconnection ID = %d, want 0", notice.ID)
 	}
-	ext, ok := msg.Op.(*ldap.ExtendedResponse)
+	ext, ok := notice.Op.(*ldap.ExtendedResponse)
 	if !ok {
-		t.Fatalf("Notice of Disconnection Op = %T, want *ldap.ExtendedResponse", msg.Op)
+		t.Fatalf("Notice of Disconnection Op = %T, want *ldap.ExtendedResponse", notice.Op)
 	}
 	if ext.Name != ldap.OIDNoticeOfDisconnection {
 		t.Fatalf("Notice of Disconnection Name = %q, want %q", ext.Name, ldap.OIDNoticeOfDisconnection)
@@ -176,13 +288,7 @@ func assertNoticeOfDisconnection(t *testing.T, msg ldap.Message, wantCode ldap.R
 	if ext.Code != wantCode {
 		t.Fatalf("Notice of Disconnection Code = %v, want %v", ext.Code, wantCode)
 	}
-}
-
-func assertDisconnectNotice(t *testing.T, c *ldap.Conn, wantCode ldap.ResultCode) {
-	t.Helper()
-	notice := mustRead(t, c)
-	assertNoticeOfDisconnection(t, notice, wantCode)
-	if _, err := c.ReadMessage(); err != io.EOF {
+	if _, err := c.ReadMessage(); !errors.Is(err, io.EOF) {
 		t.Fatalf("ReadMessage after notice error = %v, want io.EOF", err)
 	}
 }

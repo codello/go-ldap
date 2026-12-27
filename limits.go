@@ -21,7 +21,8 @@ const (
 // a negative value disables the limit or timeout.
 type Limits struct {
 	// MaxMessageSize is the maximum contents length of an incoming message in
-	// bytes, excluding its outer TLV header.
+	// bytes, excluding its outer TLV header. Exceeding it disconnects the
+	// session with [ResultProtocolError].
 	MaxMessageSize int
 
 	// MaxPending is the maximum number of concurrent requests allowed on a
@@ -31,11 +32,13 @@ type Limits struct {
 
 	// IdleTimeout is the maximum duration a session may remain idle between
 	// messages while no requests are in progress. [DefaultLimits] leaves this
-	// disabled (0).
+	// disabled (0). Exceeding it disconnects the session with
+	// [ResultUnavailable].
 	IdleTimeout time.Duration
 
 	// ReadTimeout is the maximum duration allowed to read the remainder of a
-	// message after its first byte arrives.
+	// message after its first byte arrives. Exceeding it disconnects the
+	// session with [ResultUnavailable].
 	ReadTimeout time.Duration
 
 	// WriteTimeout is the maximum duration allowed to write a single outgoing

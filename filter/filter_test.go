@@ -2,172 +2,180 @@ package filter_test
 
 import (
 	"bytes"
-	"encoding/hex"
+	"errors"
 	"reflect"
-	"strings"
 	"testing"
 
 	"codello.dev/asn1/ber"
 	"codello.dev/ldap"
-	ldapfilter "codello.dev/ldap/filter"
+	"codello.dev/ldap/filter"
 )
 
-func mustHex(t *testing.T, s string) []byte {
-	t.Helper()
-	b, err := hex.DecodeString(strings.ReplaceAll(strings.ReplaceAll(s, " ", ""), "\n", ""))
-	if err != nil {
-		t.Fatalf("invalid hex %q: %v", s, err)
-	}
-	return b
+type filterWireCase struct {
+	val     filter.Filter
+	wire    []byte
+	wantErr error
 }
 
-func TestFilter_WireRoundTrip(t *testing.T) {
-	t.Parallel()
-
-	tests := map[string]struct {
-		filter ldapfilter.Filter
-		wire   string
-	}{
-		"Present": {
-			filter: &ldapfilter.Present{Attribute: "objectClass"},
-			wire:   "87 0b 6f626a656374436c617373",
+var filterWireTests = map[string]filterWireCase{
+	"Present": {
+		val:  &filter.Present{Attribute: "objectClass"},
+		wire: []byte{0x87, 0x0b, 'o', 'b', 'j', 'e', 'c', 't', 'C', 'l', 'a', 's', 's'},
+	},
+	"Equal": {
+		val:  &filter.Equal{Attribute: "cn", Value: []byte("a")},
+		wire: []byte{0xa3, 0x07, 0x04, 0x02, 'c', 'n', 0x04, 0x01, 'a'},
+	},
+	"GreaterOrEqual": {
+		val:  &filter.GreaterOrEqual{Attribute: "n", Value: []byte("1")},
+		wire: []byte{0xa5, 0x06, 0x04, 0x01, 'n', 0x04, 0x01, '1'},
+	},
+	"LessOrEqual": {
+		val:  &filter.LessOrEqual{Attribute: "n", Value: []byte("9")},
+		wire: []byte{0xa6, 0x06, 0x04, 0x01, 'n', 0x04, 0x01, '9'},
+	},
+	"ApproxMatch": {
+		val:  &filter.ApproxMatch{Attribute: "cn", Value: []byte("al")},
+		wire: []byte{0xa8, 0x08, 0x04, 0x02, 'c', 'n', 0x04, 0x02, 'a', 'l'},
+	},
+	"Substrings": {
+		val: &filter.Substrings{
+			Attribute: "cn",
+			Initial:   []byte("a"),
+			Any:       [][]byte{[]byte("b"), []byte("c")},
+			Final:     []byte("d"),
 		},
-		"Equal": {
-			filter: &ldapfilter.Equal{Attribute: "cn", Value: []byte("a")},
-			wire:   "a3 07 04 02 636e 04 01 61",
+		wire: []byte{0xa4, 0x12, 0x04, 0x02, 'c', 'n', 0x30, 0x0c, 0x80, 0x01, 'a', 0x81, 0x01, 'b', 0x81, 0x01, 'c', 0x82, 0x01, 'd'},
+	},
+	"SubstringsEmptyInitialAndFinal": {
+		val: &filter.Substrings{
+			Attribute: "cn",
+			Initial:   []byte{},
+			Final:     []byte{},
 		},
-		"GreaterOrEqual": {
-			filter: &ldapfilter.GreaterOrEqual{Attribute: "n", Value: []byte("1")},
-			wire:   "a5 06 04 01 6e 04 01 31",
+		wire: []byte{0xa4, 0x0a, 0x04, 0x02, 'c', 'n', 0x30, 0x04, 0x80, 0x00, 0x82, 0x00},
+	},
+	"ExtensibleMatchAttributeOnly": {
+		val:  &filter.ExtensibleMatch{Attribute: "cn", Value: []byte("x")},
+		wire: []byte{0xa9, 0x07, 0x82, 0x02, 'c', 'n', 0x83, 0x01, 'x'},
+	},
+	"ExtensibleMatchRuleOnly": {
+		val:  &filter.ExtensibleMatch{MatchingRule: "2.5.13.5", Value: []byte("x")},
+		wire: []byte{0xa9, 0x0d, 0x81, 0x08, '2', '.', '5', '.', '1', '3', '.', '5', 0x83, 0x01, 'x'},
+	},
+	"ExtensibleMatchFull": {
+		val: &filter.ExtensibleMatch{
+			MatchingRule: "2.5.13.2",
+			Attribute:    "cn",
+			Value:        []byte("a"),
+			DNAttributes: true,
 		},
-		"LessOrEqual": {
-			filter: &ldapfilter.LessOrEqual{Attribute: "n", Value: []byte("9")},
-			wire:   "a6 06 04 01 6e 04 01 39",
-		},
-		"ApproxMatch": {
-			filter: &ldapfilter.ApproxMatch{Attribute: "cn", Value: []byte("al")},
-			wire:   "a8 08 04 02 636e 04 02 616c",
-		},
-		"Substrings": {
-			filter: &ldapfilter.Substrings{
-				Attribute: "cn",
-				Initial:   []byte("a"),
-				Any:       [][]byte{[]byte("b"), []byte("c")},
-				Final:     []byte("d"),
+		wire: []byte{0xa9, 0x14, 0x81, 0x08, '2', '.', '5', '.', '1', '3', '.', '2', 0x82, 0x02, 'c', 'n', 0x83, 0x01, 'a', 0x84, 0x01, 0xff},
+	},
+	"NestedAndOrNot": {
+		val: &filter.And{
+			&filter.Or{
+				&filter.Present{Attribute: "a"},
+				&filter.Present{Attribute: "b"},
 			},
-			wire: "a4 12 04 02 636e 30 0c 80 01 61 81 01 62 81 01 63 82 01 64",
+			&filter.Not{Filter: &filter.Present{Attribute: "c"}},
 		},
-		"SubstringsEmptyInitialAndFinal": {
-			filter: &ldapfilter.Substrings{
-				Attribute: "cn",
-				Initial:   []byte{},
-				Final:     []byte{},
-			},
-			wire: "a4 0a 04 02 636e 30 04 80 00 82 00",
-		},
-		"ExtensibleMatchAttributeOnly": {
-			filter: &ldapfilter.ExtensibleMatch{Attribute: "cn", Value: []byte("x")},
-			wire:   "a9 07 82 02 636e 83 01 78",
-		},
-		"ExtensibleMatchRuleOnly": {
-			filter: &ldapfilter.ExtensibleMatch{MatchingRule: "2.5.13.5", Value: []byte("x")},
-			wire:   "a9 0d 81 08 322e352e31332e35 83 01 78",
-		},
-		"ExtensibleMatchFull": {
-			filter: &ldapfilter.ExtensibleMatch{
-				MatchingRule: "2.5.13.2",
-				Attribute:    "cn",
-				Value:        []byte("a"),
-				DNAttributes: true,
-			},
-			wire: "a9 14 81 08 322e352e31332e32 82 02 636e 83 01 61 84 01 ff",
-		},
-		"NestedAndOrNot": {
-			filter: &ldapfilter.And{
-				&ldapfilter.Or{
-					&ldapfilter.Present{Attribute: "a"},
-					&ldapfilter.Present{Attribute: "b"},
-				},
-				&ldapfilter.Not{&ldapfilter.Present{Attribute: "c"}},
-			},
-			wire: "a0 0d a1 06 87 01 61 87 01 62 a2 03 87 01 63",
-		},
-	}
-
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			want := mustHex(t, tc.wire)
-
-			got, err := ber.Marshal(&tc.filter, ldap.EncodingOptions)
-			if err != nil {
-				t.Fatalf("Marshal() error = %v", err)
-			}
-			if !bytes.Equal(got, want) {
-				t.Fatalf("Marshal() =\n  % x\nwant:\n  % x", got, want)
-			}
-
-			var decoded ldapfilter.Filter
-			if err := ber.Unmarshal(want, &decoded, ldap.EncodingOptions); err != nil {
-				t.Fatalf("Unmarshal() error = %v", err)
-			}
-			if !reflect.DeepEqual(decoded, tc.filter) {
-				t.Errorf("Unmarshal() = %#v, want %#v", decoded, tc.filter)
-			}
-		})
-	}
+		wire: []byte{0xa0, 0x0d, 0xa1, 0x06, 0x87, 0x01, 'a', 0x87, 0x01, 'b', 0xa2, 0x03, 0x87, 0x01, 'c'},
+	},
 }
 
-func TestFilter_EncodeRejected(t *testing.T) {
+func TestFilter_Wire(t *testing.T) {
 	t.Parallel()
 
-	cases := map[string]ldapfilter.Filter{
-		"EmptyAnd":                  &ldapfilter.And{},
-		"EmptyOr":                   &ldapfilter.Or{},
-		"EmptySubstrings":           &ldapfilter.Substrings{Attribute: "cn"},
-		"ExtensibleMatchNoRuleAttr": &ldapfilter.ExtensibleMatch{Value: []byte("x")},
+	marshalOnly := map[string]filterWireCase{
+		"EmptyAnd":                  {val: &filter.And{}, wantErr: &ber.EncodeError{}},
+		"EmptyOr":                   {val: &filter.Or{}, wantErr: &ber.EncodeError{}},
+		"EmptySubstrings":           {val: &filter.Substrings{Attribute: "cn"}, wantErr: &ber.EncodeError{}},
+		"ExtensibleMatchNoRuleAttr": {val: &filter.ExtensibleMatch{Value: []byte("x")}, wantErr: &ber.EncodeError{}},
 	}
-	for name, f := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			if _, err := ber.Marshal(&f, ldap.EncodingOptions); err == nil {
-				t.Error("Marshal() = nil, want constraint error")
-			}
-		})
-	}
-}
 
-func TestFilter_InvalidDecode(t *testing.T) {
-	t.Parallel()
+	unmarshalOnly := map[string]filterWireCase{
+		"InitialNotFirst": {
+			wire:    []byte{0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x81, 0x01, 'a', 0x80, 0x01, 'b'},
+			wantErr: &ber.StructuralError{},
+		},
+		"DuplicateInitial": {
+			wire:    []byte{0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x80, 0x01, 'a', 0x80, 0x01, 'b'},
+			wantErr: &ber.StructuralError{},
+		},
+		"AnyAfterFinal": {
+			wire:    []byte{0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x82, 0x01, 'a', 0x81, 0x01, 'b'},
+			wantErr: &ber.StructuralError{},
+		},
+		"DuplicateFinal": {
+			wire:    []byte{0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x82, 0x01, 'a', 0x82, 0x01, 'b'},
+			wantErr: &ber.StructuralError{},
+		},
+		"ExtensibleMatchNoRuleAttr": {
+			wire:    []byte{0xa9, 0x03, 0x83, 0x01, 'x'},
+			wantErr: &ber.StructuralError{},
+		},
+		// Not wrapping unknown filter tag [10] (0x8a).
+		"UnknownNestedAlternative": {
+			wire: []byte{0xa2, 0x03, 0x8a, 0x01, 0x00},
+			val:  &filter.Not{Filter: nil},
+		},
+	}
 
-	cases := map[string]string{
-		"InitialNotFirst":           "a4 0c 04 02 636e 30 06 81 01 61 80 01 62",
-		"DuplicateInitial":          "a4 0c 04 02 636e 30 06 80 01 61 80 01 62",
-		"AnyAfterFinal":             "a4 0c 04 02 636e 30 06 82 01 61 81 01 62",
-		"DuplicateFinal":            "a4 0c 04 02 636e 30 06 82 01 61 82 01 62",
-		"ExtensibleMatchNoRuleAttr": "a9 03 83 01 78",
+	runMarshal := func(t *testing.T, tests map[string]filterWireCase) {
+		t.Helper()
+		for name, tc := range tests {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				f := tc.val
+				got, err := ber.Marshal(&f, ldap.EncodingOptions)
+				if tc.wantErr != nil {
+					if !errors.As(err, reflect.New(reflect.TypeOf(tc.wantErr)).Interface()) {
+						t.Errorf("Marshal() error = %v, want %T", err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Marshal() error = %v", err)
+				}
+				if !bytes.Equal(got, tc.wire) {
+					t.Errorf("Marshal() =\n  % x\nwant:\n  % x", got, tc.wire)
+				}
+			})
+		}
 	}
-	for name, hexWire := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			var f ldapfilter.Filter
-			if err := ber.Unmarshal(mustHex(t, hexWire), &f, ldap.EncodingOptions); err == nil {
-				t.Errorf("Unmarshal() = %#v, want error", f)
-			}
-		})
-	}
-}
 
-func TestFilter_UnknownNestedAlternative(t *testing.T) {
-	t.Parallel()
+	runUnmarshal := func(t *testing.T, tests map[string]filterWireCase) {
+		t.Helper()
+		for name, tc := range tests {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				var got filter.Filter
+				err := ber.Unmarshal(tc.wire, &got, ldap.EncodingOptions)
+				if tc.wantErr != nil {
+					if !errors.As(err, reflect.New(reflect.TypeOf(tc.wantErr)).Interface()) {
+						t.Errorf("Unmarshal() error = %v, want %T", err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Unmarshal() error = %v", err)
+				}
+				if !reflect.DeepEqual(got, tc.val) {
+					t.Errorf("Unmarshal() = %#v, want %#v", got, tc.val)
+				}
+			})
+		}
+	}
 
-	// Not wrapping unknown filter tag [10] (0x8a).
-	var f ldapfilter.Filter
-	if err := ber.Unmarshal(mustHex(t, "a2 03 8a 01 00"), &f, ldap.EncodingOptions); err != nil {
-		t.Fatalf("Unmarshal() error = %v", err)
-	}
-	not, ok := f.(*ldapfilter.Not)
-	if !ok || not.Filter != nil {
-		t.Errorf("Unmarshal() = %#v, want &Not{Filter: nil}", f)
-	}
+	t.Run("Marshal", func(t *testing.T) {
+		t.Parallel()
+		runMarshal(t, filterWireTests)
+		runMarshal(t, marshalOnly)
+	})
+	t.Run("Unmarshal", func(t *testing.T) {
+		t.Parallel()
+		runUnmarshal(t, filterWireTests)
+		runUnmarshal(t, unmarshalOnly)
+	})
 }
