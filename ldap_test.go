@@ -1,6 +1,7 @@
 package ldap_test
 
 import (
+	"errors"
 	"testing"
 
 	"codello.dev/ldap"
@@ -35,6 +36,62 @@ func TestOID_IsValid(t *testing.T) {
 			t.Parallel()
 			if got := tc.oid.IsValid(); got != tc.want {
 				t.Errorf("OID(%q).IsValid() = %t, want %t", tc.oid, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckCriticalControls(t *testing.T) {
+	t.Parallel()
+
+	const (
+		oidA ldap.OID = "1.2.3.1"
+		oidB ldap.OID = "1.2.3.2"
+		oidC ldap.OID = "1.2.3.3"
+	)
+
+	tests := map[string]struct {
+		controls  []ldap.Control
+		supported []ldap.OID
+		wantErr   bool
+	}{
+		"Empty": {
+			wantErr: false,
+		},
+		"NonCriticalUnsupported": {
+			controls: []ldap.Control{{Type: oidA, Critical: false}},
+			wantErr:  false,
+		},
+		"CriticalSupported": {
+			controls:  []ldap.Control{{Type: oidA, Critical: true}, {Type: oidB, Critical: true}},
+			supported: []ldap.OID{oidB, oidA},
+			wantErr:   false,
+		},
+		"CriticalUnsupported": {
+			controls:  []ldap.Control{{Type: oidA, Critical: true}},
+			supported: []ldap.OID{oidB},
+			wantErr:   true,
+		},
+		"MixedSupportedAndUnsupported": {
+			controls:  []ldap.Control{{Type: oidA, Critical: true}, {Type: oidC, Critical: true}},
+			supported: []ldap.OID{oidA, oidB},
+			wantErr:   true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := ldap.CheckCriticalControls(tc.controls, tc.supported...)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("CheckCriticalControls() error = %v, want nil", err)
+				}
+				return
+			}
+			ldapErr, ok := errors.AsType[*ldap.Error](err)
+			if !ok || ldapErr.Code != ldap.ResultUnavailableCriticalExtension {
+				t.Fatalf("CheckCriticalControls() error = %v, want *ldap.Error with unavailableCriticalExtension", err)
 			}
 		})
 	}

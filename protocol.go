@@ -3,6 +3,7 @@ package ldap
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 )
 
@@ -21,8 +22,8 @@ import (
 //     Otherwise it calls next.
 //   - StartTLS ([ExtendedRequest] with [OIDStartTLS]) is handled without
 //     calling next, upgrading the session using [Server.TLSConfig] when
-//     configured with certificates and no TLS layer or in-flight requests are
-//     active.
+//     configured with certificates and no TLS layer, critical controls, or
+//     in-flight requests are present.
 //
 // ProtocolDefaults panics if next is nil.
 func ProtocolDefaults(next Handler) Handler {
@@ -45,6 +46,9 @@ func (p protocolHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Me
 
 	switch op := msg.Op.(type) {
 	case *AbandonRequest:
+		if CheckCriticalControls(msg.Controls) != nil {
+			return
+		}
 		sess.Abandon(op.MessageID)
 		p.next.ServeLDAP(ctx, w, msg)
 	case *UnbindRequest:
@@ -73,7 +77,7 @@ func (p protocolHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Me
 		p.next.ServeLDAP(ctx, w, msg)
 	case *ExtendedRequest:
 		if op.Name == OIDStartTLS {
-			handleStartTLS(ctx, w, sess, op)
+			handleStartTLS(ctx, w, sess, op, msg.Controls)
 			return
 		}
 		p.next.ServeLDAP(ctx, w, msg)
@@ -83,20 +87,30 @@ func (p protocolHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Me
 }
 
 // handleStartTLS processes an RFC 4511 section 4.14 StartTLS extended request.
-func handleStartTLS(ctx context.Context, w ResponseWriter, sess *Session, req *ExtendedRequest) {
-	if _, active := sess.TLSConnectionState(); active {
+func handleStartTLS(ctx context.Context, w ResponseWriter, sess *Session, req *ExtendedRequest, controls []Control) {
+	_, active := sess.TLSConnectionState()
+	srv := ServerFromContext(ctx)
+	if !active && (srv == nil || !tlsConfigHasCert(srv.TLSConfig)) {
+		_ = w.WriteResponse(&ExtendedResponse{
+			Code:              ResultProtocolError,
+			DiagnosticMessage: "StartTLS not supported",
+		})
+		return
+	}
+	if err := CheckCriticalControls(controls); err != nil {
+		if ldapErr, ok := errors.AsType[*Error](err); ok {
+			_ = w.WriteResponse(&ExtendedResponse{
+				Result: ldapErr.Result,
+				Name:   OIDStartTLS,
+			})
+		}
+		return
+	}
+	if active {
 		_ = w.WriteResponse(&ExtendedResponse{
 			Code:              ResultOperationsError,
 			DiagnosticMessage: "TLS already active",
 			Name:              OIDStartTLS,
-		})
-		return
-	}
-	srv := ServerFromContext(ctx)
-	if srv == nil || !tlsConfigHasCert(srv.TLSConfig) {
-		_ = w.WriteResponse(&ExtendedResponse{
-			Code:              ResultProtocolError,
-			DiagnosticMessage: "StartTLS not supported",
 		})
 		return
 	}

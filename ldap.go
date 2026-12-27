@@ -6,6 +6,7 @@
 package ldap
 
 import (
+	"slices"
 	"strings"
 
 	"codello.dev/asn1"
@@ -77,9 +78,24 @@ type URI string
 // Control carries extension data on an LDAP [Message] (RFC 4511,
 // section 4.1.11).
 type Control struct {
-	Type        OID
-	Criticality bool
-	Value       []byte
+	Type     OID
+	Critical bool
+	Value    []byte
+}
+
+// CheckCriticalControls reports whether every critical control in controls has
+// an OID listed in supported. If an unsupported critical control is present, it
+// returns an [*Error] with [ResultUnavailableCriticalExtension].
+func CheckCriticalControls(controls []Control, supported ...OID) error {
+	for _, ctrl := range controls {
+		if !ctrl.Critical {
+			continue
+		}
+		if !slices.Contains(supported, ctrl.Type) {
+			return Errorf(ResultUnavailableCriticalExtension, "unsupported critical control %s", ctrl.Type)
+		}
+	}
+	return nil
 }
 
 // PartialAttribute holds an attribute description and zero or more values

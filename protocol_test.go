@@ -88,6 +88,64 @@ func TestProtocolDefaults_Abandon(t *testing.T) {
 	if got := <-abandonSeen; got != 1 {
 		t.Fatalf("handler saw AbandonRequest.MessageID = %d, want 1", got)
 	}
+
+	t.Run("CriticalControlIgnored", func(t *testing.T) {
+		t.Parallel()
+
+		searchStarted := make(chan struct{})
+		releaseSearch := make(chan struct{})
+		var abandonCalled atomic.Bool
+
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				switch msg.Op.(type) {
+				case *ldap.SearchRequest:
+					close(searchStarted)
+					select {
+					case <-releaseSearch:
+						_ = w.WriteResponse(&ldap.SearchResultDone{Code: ldap.ResultSuccess})
+					case <-ctx.Done():
+					}
+				case *ldap.AbandonRequest:
+					abandonCalled.Store(true)
+				case *ldap.DelRequest:
+					close(releaseSearch)
+					_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		mustWrite(t, c, ldap.Message{
+			ID: 1,
+			Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}},
+		})
+		<-searchStarted
+
+		// Abandon with critical control must not cancel the search or call next.
+		mustWrite(t, c, ldap.Message{
+			ID:       2,
+			Op:       &ldap.AbandonRequest{MessageID: 1},
+			Controls: []ldap.Control{{Type: "1.2.3.4", Critical: true}},
+		})
+		// A subsequent synchronous-ordered request proves the Abandon was already processed.
+		mustWrite(t, c, ldap.Message{ID: 3, Op: &ldap.DelRequest{Entry: "cn=x"}})
+
+		seen := make(map[ldap.MessageID]ldap.Operation, 2)
+		for range 2 {
+			msg := mustRead(t, c)
+			seen[msg.ID] = msg.Op
+		}
+		if sr, ok := seen[1].(*ldap.SearchResultDone); !ok || sr.Code != ldap.ResultSuccess {
+			t.Fatalf("search response = %#v, want ResultSuccess (not abandoned)", seen[1])
+		}
+		if dr, ok := seen[3].(*ldap.DelResponse); !ok || dr.Code != ldap.ResultSuccess {
+			t.Fatalf("del response = %#v, want ResultSuccess", seen[3])
+		}
+		if abandonCalled.Load() {
+			t.Fatal("AbandonRequest with critical control reached next handler")
+		}
+	})
 }
 
 func TestProtocolDefaults_Unbind(t *testing.T) {
@@ -248,6 +306,7 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 	rejected := map[string]struct {
 		tlsCfg   *tls.Config
 		startTLS *ldap.ExtendedRequest
+		controls []ldap.Control
 		inFlight bool
 		preTLS   bool
 		wantCode ldap.ResultCode
@@ -262,6 +321,13 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 			tlsCfg:   &tls.Config{MinVersion: tls.VersionTLS13},
 			startTLS: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
 			wantCode: ldap.ResultProtocolError,
+		},
+		"CriticalControl": {
+			tlsCfg:   serverTLS.Clone(),
+			startTLS: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
+			controls: []ldap.Control{{Type: "1.2.3.4", Critical: true}},
+			wantCode: ldap.ResultUnavailableCriticalExtension,
+			wantName: ldap.OIDStartTLS,
 		},
 		"RequestHasValue": {
 			tlsCfg:   serverTLS.Clone(),
@@ -281,6 +347,14 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 			startTLS: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
 			preTLS:   true,
 			wantCode: ldap.ResultOperationsError,
+			wantName: ldap.OIDStartTLS,
+		},
+		"AlreadyActiveWithCriticalControl": {
+			tlsCfg:   serverTLS.Clone(),
+			startTLS: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
+			controls: []ldap.Control{{Type: "1.2.3.4", Critical: true}},
+			preTLS:   true,
+			wantCode: ldap.ResultUnavailableCriticalExtension,
 			wantName: ldap.OIDStartTLS,
 		},
 	}
@@ -327,7 +401,7 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 				<-started
 			}
 
-			resp := roundTrip(t, c, ldap.Message{ID: 2, Op: tc.startTLS})
+			resp := roundTrip(t, c, ldap.Message{ID: 2, Op: tc.startTLS, Controls: tc.controls})
 			er, ok := resp.Op.(*ldap.ExtendedResponse)
 			if !ok || er.Code != tc.wantCode || er.Name != tc.wantName {
 				t.Fatalf("StartTLS response = %#v, want code %v with Name %q", resp.Op, tc.wantCode, tc.wantName)
@@ -356,8 +430,9 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 		c := dialServer(t, startServer(t, srv))
 
 		resp := roundTrip(t, c, ldap.Message{
-			ID: 1,
-			Op: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
+			ID:       1,
+			Op:       &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
+			Controls: []ldap.Control{{Type: "1.2.3.4", Critical: false}},
 		})
 		er, ok := resp.Op.(*ldap.ExtendedResponse)
 		if !ok || er.Code != ldap.ResultSuccess || er.Name != ldap.OIDStartTLS {

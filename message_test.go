@@ -387,7 +387,7 @@ var messageWireTests = map[string]messageWireCase{
 			Op: &ldap.UnbindRequest{},
 			Controls: []ldap.Control{
 				{Type: "1.2"},
-				{Type: "1.3", Criticality: true, Value: []byte{0x05}},
+				{Type: "1.3", Critical: true, Value: []byte{0x05}},
 				{Type: "1.4", Value: []byte{}},
 			},
 		},

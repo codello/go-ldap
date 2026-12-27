@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 )
 
@@ -163,12 +164,65 @@ func (w *muxSearchWriter) WriteReference(ref *SearchResultReference, controls ..
 	return w.w.WriteResponse(ref, controls...)
 }
 
+// handleConfig collects registration options for a [ServeMux] handler.
+type handleConfig struct {
+	controls []OID
+}
+
+// HandleOption configures a handler registration on [ServeMux].
+type HandleOption struct {
+	apply func(*handleConfig)
+}
+
+// SupportedControls declares request control OIDs supported by a [ServeMux]
+// handler. SupportedControls panics if any OID is not valid.
+func SupportedControls(oids ...OID) HandleOption {
+	for _, oid := range oids {
+		if !oid.IsValid() {
+			panic("ldap: invalid control OID: " + string(oid))
+		}
+	}
+	copied := slices.Clone(oids)
+	return HandleOption{
+		apply: func(cfg *handleConfig) {
+			for _, oid := range copied {
+				if !slices.Contains(cfg.controls, oid) {
+					cfg.controls = append(cfg.controls, oid)
+				}
+			}
+		},
+	}
+}
+
+// muxHandler pairs an adapted handler function with its registration
+// configuration.
+type muxHandler struct {
+	fn func(*muxContext, Message)
+	handleConfig
+}
+
+// newMuxHandler constructs a [muxHandler] by applying opts to fn.
+func newMuxHandler(fn func(*muxContext, Message), opts ...HandleOption) muxHandler {
+	h := muxHandler{fn: fn}
+	for _, opt := range opts {
+		if opt.apply != nil {
+			opt.apply(&h.handleConfig)
+		}
+	}
+	return h
+}
+
 // ServeMux routes LDAP requests to registered handler functions. The zero value
 // is ready to use.
 //
 // Requests without a registered handler receive [ResultUnwillingToPerform],
 // extended requests with an unregistered OID receive [ResultProtocolError],
 // and unregistered [UnbindRequest] and [AbandonRequest] operations are ignored.
+//
+// Critical request controls whose OID is not declared via [SupportedControls]
+// for the matched handler are rejected with
+// [ResultUnavailableCriticalExtension] before the handler is called. Control
+// criticality on [UnbindRequest] is ignored per RFC 4511, section 4.1.11.
 //
 // For handlers that return an error, a non-nil [*Error] is sent using its
 // [Result]. [ErrRequestAbandoned] and [ErrSessionClosed] are ignored. Other
@@ -180,114 +234,157 @@ func (w *muxSearchWriter) WriteReference(ref *SearchResultReference, controls ..
 // ServeMux is safe for concurrent use.
 type ServeMux struct {
 	mu       sync.RWMutex
-	bind     func(context.Context, *BindRequest) (*BindResponse, error)
-	search   func(context.Context, SearchWriter, *SearchRequest) error
-	modify   func(context.Context, *ModifyRequest) error
-	add      func(context.Context, *AddRequest) error
-	del      func(context.Context, *DelRequest) error
-	modifyDN func(context.Context, *ModifyDNRequest) error
-	compare  func(context.Context, *CompareRequest) (bool, error)
-	extended map[OID]func(context.Context, *ExtendedRequest) (*ExtendedResponse, error)
-	unbind   func(context.Context, *UnbindRequest)
-	abandon  func(context.Context, *AbandonRequest)
+	bind     muxHandler
+	search   muxHandler
+	modify   muxHandler
+	add      muxHandler
+	del      muxHandler
+	modifyDN muxHandler
+	compare  muxHandler
+	extended map[OID]muxHandler
+	unbind   muxHandler
+	abandon  muxHandler
 }
 
 // HandleBind registers fn to handle [BindRequest] messages. Returning (nil,
 // nil) responds with [ResultSuccess]. On successful authentication, fn must
 // call [Session.SetAuthzID] to update the session identity. HandleBind panics
 // if fn is nil.
-func (m *ServeMux) HandleBind(fn func(ctx context.Context, req *BindRequest) (*BindResponse, error)) {
+func (m *ServeMux) HandleBind(fn func(ctx context.Context, req *BindRequest) (*BindResponse, error), opts ...HandleOption) {
 	if fn == nil {
 		panic("ldap: nil bind handler")
 	}
+	h := newMuxHandler(func(reqCtx *muxContext, msg Message) {
+		resp, err := fn(reqCtx, msg.Op.(*BindRequest))
+		if err != nil || resp == nil {
+			reqCtx.writeResult(msg, err)
+			return
+		}
+		reqCtx.writeResponse(msg, resp)
+	}, opts...)
 	m.mu.Lock()
-	m.bind = fn
+	m.bind = h
 	m.mu.Unlock()
 }
 
 // HandleSearch registers fn to handle [SearchRequest] messages. Returning nil
 // responds with [SearchResultDone] carrying [ResultSuccess]. HandleSearch
 // panics if fn is nil.
-func (m *ServeMux) HandleSearch(fn func(ctx context.Context, w SearchWriter, req *SearchRequest) error) {
+func (m *ServeMux) HandleSearch(fn func(ctx context.Context, w SearchWriter, req *SearchRequest) error, opts ...HandleOption) {
 	if fn == nil {
 		panic("ldap: nil search handler")
 	}
+	h := newMuxHandler(func(reqCtx *muxContext, msg Message) {
+		reqCtx.writeResult(msg, fn(reqCtx, (*muxSearchWriter)(reqCtx), msg.Op.(*SearchRequest)))
+	}, opts...)
 	m.mu.Lock()
-	m.search = fn
+	m.search = h
 	m.mu.Unlock()
 }
 
 // HandleModify registers fn to handle [ModifyRequest] messages. Returning nil
 // responds with [ResultSuccess]. HandleModify panics if fn is nil.
-func (m *ServeMux) HandleModify(fn func(ctx context.Context, req *ModifyRequest) error) {
+func (m *ServeMux) HandleModify(fn func(ctx context.Context, req *ModifyRequest) error, opts ...HandleOption) {
 	if fn == nil {
 		panic("ldap: nil modify handler")
 	}
+	h := newMuxHandler(func(reqCtx *muxContext, msg Message) {
+		reqCtx.writeResult(msg, fn(reqCtx, msg.Op.(*ModifyRequest)))
+	}, opts...)
 	m.mu.Lock()
-	m.modify = fn
+	m.modify = h
 	m.mu.Unlock()
 }
 
 // HandleAdd registers fn to handle [AddRequest] messages. Returning nil
 // responds with [ResultSuccess]. HandleAdd panics if fn is nil.
-func (m *ServeMux) HandleAdd(fn func(ctx context.Context, req *AddRequest) error) {
+func (m *ServeMux) HandleAdd(fn func(ctx context.Context, req *AddRequest) error, opts ...HandleOption) {
 	if fn == nil {
 		panic("ldap: nil add handler")
 	}
+	h := newMuxHandler(func(reqCtx *muxContext, msg Message) {
+		reqCtx.writeResult(msg, fn(reqCtx, msg.Op.(*AddRequest)))
+	}, opts...)
 	m.mu.Lock()
-	m.add = fn
+	m.add = h
 	m.mu.Unlock()
 }
 
 // HandleDel registers fn to handle [DelRequest] messages. Returning nil
 // responds with [ResultSuccess]. HandleDel panics if fn is nil.
-func (m *ServeMux) HandleDel(fn func(ctx context.Context, req *DelRequest) error) {
+func (m *ServeMux) HandleDel(fn func(ctx context.Context, req *DelRequest) error, opts ...HandleOption) {
 	if fn == nil {
 		panic("ldap: nil delete handler")
 	}
+	h := newMuxHandler(func(reqCtx *muxContext, msg Message) {
+		reqCtx.writeResult(msg, fn(reqCtx, msg.Op.(*DelRequest)))
+	}, opts...)
 	m.mu.Lock()
-	m.del = fn
+	m.del = h
 	m.mu.Unlock()
 }
 
 // HandleModifyDN registers fn to handle [ModifyDNRequest] messages. Returning
 // nil responds with [ResultSuccess]. HandleModifyDN panics if fn is nil.
-func (m *ServeMux) HandleModifyDN(fn func(ctx context.Context, req *ModifyDNRequest) error) {
+func (m *ServeMux) HandleModifyDN(fn func(ctx context.Context, req *ModifyDNRequest) error, opts ...HandleOption) {
 	if fn == nil {
 		panic("ldap: nil modify DN handler")
 	}
+	h := newMuxHandler(func(reqCtx *muxContext, msg Message) {
+		reqCtx.writeResult(msg, fn(reqCtx, msg.Op.(*ModifyDNRequest)))
+	}, opts...)
 	m.mu.Lock()
-	m.modifyDN = fn
+	m.modifyDN = h
 	m.mu.Unlock()
 }
 
 // HandleCompare registers fn to handle [CompareRequest] messages. The response
 // is [ResultCompareTrue] or [ResultCompareFalse] depending on the boolean
 // returned by fn. HandleCompare panics if fn is nil.
-func (m *ServeMux) HandleCompare(fn func(ctx context.Context, req *CompareRequest) (bool, error)) {
+func (m *ServeMux) HandleCompare(fn func(ctx context.Context, req *CompareRequest) (bool, error), opts ...HandleOption) {
 	if fn == nil {
 		panic("ldap: nil compare handler")
 	}
+	h := newMuxHandler(func(reqCtx *muxContext, msg Message) {
+		matched, err := fn(reqCtx, msg.Op.(*CompareRequest))
+		if err != nil {
+			reqCtx.writeResult(msg, err)
+			return
+		}
+		code := ResultCompareFalse
+		if matched {
+			code = ResultCompareTrue
+		}
+		reqCtx.writeResponse(msg, &CompareResponse{Code: code})
+	}, opts...)
 	m.mu.Lock()
-	m.compare = fn
+	m.compare = h
 	m.mu.Unlock()
 }
 
 // HandleExtended registers fn to handle [ExtendedRequest] messages with request
 // name oid. Returning (nil, nil) responds with [ResultSuccess]. HandleExtended
 // panics if oid is not a valid [OID] or if fn is nil.
-func (m *ServeMux) HandleExtended(oid OID, fn func(ctx context.Context, req *ExtendedRequest) (*ExtendedResponse, error)) {
+func (m *ServeMux) HandleExtended(oid OID, fn func(ctx context.Context, req *ExtendedRequest) (*ExtendedResponse, error), opts ...HandleOption) {
 	if !oid.IsValid() {
 		panic("ldap: invalid extended operation OID: " + string(oid))
 	}
 	if fn == nil {
 		panic("ldap: nil extended handler")
 	}
+	h := newMuxHandler(func(reqCtx *muxContext, msg Message) {
+		resp, err := fn(reqCtx, msg.Op.(*ExtendedRequest))
+		if err != nil || resp == nil {
+			reqCtx.writeResult(msg, err)
+			return
+		}
+		reqCtx.writeResponse(msg, resp)
+	}, opts...)
 	m.mu.Lock()
 	if m.extended == nil {
-		m.extended = make(map[OID]func(context.Context, *ExtendedRequest) (*ExtendedResponse, error))
+		m.extended = make(map[OID]muxHandler)
 	}
-	m.extended[oid] = fn
+	m.extended[oid] = h
 	m.mu.Unlock()
 }
 
@@ -298,154 +395,88 @@ func (m *ServeMux) HandleUnbind(fn func(ctx context.Context, req *UnbindRequest)
 	if fn == nil {
 		panic("ldap: nil unbind handler")
 	}
+	h := newMuxHandler(func(reqCtx *muxContext, msg Message) {
+		fn(reqCtx, msg.Op.(*UnbindRequest))
+	})
 	m.mu.Lock()
-	m.unbind = fn
+	m.unbind = h
 	m.mu.Unlock()
 }
 
 // HandleAbandon registers fn to handle [AbandonRequest] messages. Abandon
 // requests run synchronously on the session's read loop, so fn should not
 // block (see [Server.Synchronous]). HandleAbandon panics if fn is nil.
-func (m *ServeMux) HandleAbandon(fn func(ctx context.Context, req *AbandonRequest)) {
+//
+// Note that [ProtocolDefaults] doesn't forward Abandon requests.
+func (m *ServeMux) HandleAbandon(fn func(ctx context.Context, req *AbandonRequest), opts ...HandleOption) {
 	if fn == nil {
 		panic("ldap: nil abandon handler")
 	}
+	h := newMuxHandler(func(reqCtx *muxContext, msg Message) {
+		fn(reqCtx, msg.Op.(*AbandonRequest))
+	}, opts...)
 	m.mu.Lock()
-	m.abandon = fn
+	m.abandon = h
 	m.mu.Unlock()
 }
 
 // ServeLDAP implements [Handler].
-//
-//nolint:contextcheck // reqCtx wraps ctx directly by embedding context.Context
 func (m *ServeMux) ServeLDAP(ctx context.Context, w ResponseWriter, msg Message) {
+	m.mu.RLock()
+	var h muxHandler
+	var unregisteredCode ResultCode
+	var noResponse, ignoreCritical bool
+	switch op := msg.Op.(type) {
+	case *BindRequest:
+		h, unregisteredCode = m.bind, ResultUnwillingToPerform
+	case *SearchRequest:
+		h, unregisteredCode = m.search, ResultUnwillingToPerform
+	case *ModifyRequest:
+		h, unregisteredCode = m.modify, ResultUnwillingToPerform
+	case *AddRequest:
+		h, unregisteredCode = m.add, ResultUnwillingToPerform
+	case *DelRequest:
+		h, unregisteredCode = m.del, ResultUnwillingToPerform
+	case *ModifyDNRequest:
+		h, unregisteredCode = m.modifyDN, ResultUnwillingToPerform
+	case *CompareRequest:
+		h, unregisteredCode = m.compare, ResultUnwillingToPerform
+	case *ExtendedRequest:
+		h, unregisteredCode = m.extended[op.Name], ResultProtocolError
+	case *UnbindRequest:
+		h, noResponse, ignoreCritical = m.unbind, true, true
+	case *AbandonRequest:
+		h, noResponse = m.abandon, true
+	default:
+		m.mu.RUnlock()
+		return
+	}
+	m.mu.RUnlock()
+
+	if h.fn == nil {
+		if !noResponse {
+			_ = WriteResult(w, msg.Op, Result{Code: unregisteredCode})
+		}
+		return
+	}
+	var ctrlErr error
+	if !ignoreCritical {
+		ctrlErr = CheckCriticalControls(msg.Controls, h.controls...)
+	}
+	if ctrlErr != nil {
+		if ldapErr, ok := errors.AsType[*Error](ctrlErr); !noResponse && ok {
+			_ = WriteResult(w, msg.Op, ldapErr.Result)
+		}
+		return
+	}
 	reqCtx := &muxContext{
 		Context:     ctx,
 		reqControls: msg.Controls,
-		w:           w,
 	}
-
-	switch op := msg.Op.(type) {
-	case *BindRequest:
-		m.mu.RLock()
-		fn := m.bind
-		m.mu.RUnlock()
-		if fn == nil {
-			_ = w.WriteResponse(&BindResponse{Code: ResultUnwillingToPerform})
-			return
-		}
-		resp, err := fn(reqCtx, op)
-		if err != nil || resp == nil {
-			reqCtx.writeResult(msg, err)
-			return
-		}
-		reqCtx.writeResponse(msg, resp)
-
-	case *SearchRequest:
-		m.mu.RLock()
-		fn := m.search
-		m.mu.RUnlock()
-		if fn == nil {
-			_ = w.WriteResponse(&SearchResultDone{Code: ResultUnwillingToPerform})
-			return
-		}
-		err := fn(reqCtx, (*muxSearchWriter)(reqCtx), op)
-		reqCtx.writeResult(msg, err)
-
-	case *ModifyRequest:
-		m.mu.RLock()
-		fn := m.modify
-		m.mu.RUnlock()
-		if fn == nil {
-			_ = w.WriteResponse(&ModifyResponse{Code: ResultUnwillingToPerform})
-			return
-		}
-		reqCtx.writeResult(msg, fn(reqCtx, op))
-
-	case *AddRequest:
-		m.mu.RLock()
-		fn := m.add
-		m.mu.RUnlock()
-		if fn == nil {
-			_ = w.WriteResponse(&AddResponse{Code: ResultUnwillingToPerform})
-			return
-		}
-		reqCtx.writeResult(msg, fn(reqCtx, op))
-
-	case *DelRequest:
-		m.mu.RLock()
-		fn := m.del
-		m.mu.RUnlock()
-		if fn == nil {
-			_ = w.WriteResponse(&DelResponse{Code: ResultUnwillingToPerform})
-			return
-		}
-		reqCtx.writeResult(msg, fn(reqCtx, op))
-
-	case *ModifyDNRequest:
-		m.mu.RLock()
-		fn := m.modifyDN
-		m.mu.RUnlock()
-		if fn == nil {
-			_ = w.WriteResponse(&ModifyDNResponse{Code: ResultUnwillingToPerform})
-			return
-		}
-		reqCtx.writeResult(msg, fn(reqCtx, op))
-
-	case *CompareRequest:
-		m.mu.RLock()
-		fn := m.compare
-		m.mu.RUnlock()
-		if fn == nil {
-			_ = w.WriteResponse(&CompareResponse{Code: ResultUnwillingToPerform})
-			return
-		}
-		matched, err := fn(reqCtx, op)
-		if err != nil {
-			reqCtx.writeResult(msg, err)
-			return
-		}
-		code := ResultCompareFalse
-		if matched {
-			code = ResultCompareTrue
-		}
-		reqCtx.writeResponse(msg, &CompareResponse{Code: code})
-
-	case *ExtendedRequest:
-		m.mu.RLock()
-		fn := m.extended[op.Name]
-		m.mu.RUnlock()
-		if fn == nil {
-			_ = w.WriteResponse(&ExtendedResponse{Code: ResultProtocolError})
-			return
-		}
-		resp, err := fn(reqCtx, op)
-		if err != nil || resp == nil {
-			reqCtx.writeResult(msg, err)
-			return
-		}
-		reqCtx.writeResponse(msg, resp)
-
-	case *UnbindRequest:
-		m.mu.RLock()
-		fn := m.unbind
-		m.mu.RUnlock()
-		if fn == nil {
-			return
-		}
-		reqCtx.w = nil
-		fn(reqCtx, op)
-
-	case *AbandonRequest:
-		m.mu.RLock()
-		fn := m.abandon
-		m.mu.RUnlock()
-		if fn == nil {
-			return
-		}
-		reqCtx.w = nil
-		fn(reqCtx, op)
+	if !noResponse {
+		reqCtx.w = w
 	}
+	h.fn(reqCtx, msg)
 }
 
 // emptyMux is the read-only empty [ServeMux] used when a handler is nil.

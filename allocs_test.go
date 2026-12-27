@@ -119,7 +119,7 @@ func TestAllocs(t *testing.T) {
 						DiagnosticMessage: "ok",
 					},
 					Controls: []ldap.Control{
-						{Type: "1.2.840.113556.1.4.319", Criticality: true, Value: []byte{0x30, 0x05, 0x02, 0x01, 0x00, 0x04, 0x00}},
+						{Type: "1.2.840.113556.1.4.319", Critical: true, Value: []byte{0x30, 0x05, 0x02, 0x01, 0x00, 0x04, 0x00}},
 					},
 				},
 			},
