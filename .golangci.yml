@@ -138,6 +138,12 @@ linters:
       require-explanation: true
       require-specific: true
 
+    # UnmarshalControl mutates the receiver on value-type controls, matching
+    # encoding.TextUnmarshaler's UnmarshalText.
+    recvcheck:
+      exclusions:
+        - "*.UnmarshalControl"
+
   exclusions:
     rules:
       # Tests have fewer rules:

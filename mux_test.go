@@ -860,6 +860,7 @@ func TestServeMux_PanicsOnInvalidRegistration(t *testing.T) {
 	dummyExt := func(context.Context, *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
 		return nil, nil //nolint:nilnil // Dummy handler; registration panics before it can run.
 	}
+	var nilExt func(context.Context, *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error)
 
 	tests := map[string]func(*ldap.ServeMux){
 		"NilBind":             func(m *ldap.ServeMux) { m.HandleBind(nil) },
@@ -869,7 +870,7 @@ func TestServeMux_PanicsOnInvalidRegistration(t *testing.T) {
 		"NilDel":              func(m *ldap.ServeMux) { m.HandleDel(nil) },
 		"NilModifyDN":         func(m *ldap.ServeMux) { m.HandleModifyDN(nil) },
 		"NilCompare":          func(m *ldap.ServeMux) { m.HandleCompare(nil) },
-		"NilExtended":         func(m *ldap.ServeMux) { m.HandleExtended("1.2.3", nil) },
+		"NilExtended":         func(m *ldap.ServeMux) { m.HandleExtended("1.2.3", nilExt) },
 		"EmptyOID":            func(m *ldap.ServeMux) { m.HandleExtended("", dummyExt) },
 		"InvalidOID":          func(m *ldap.ServeMux) { m.HandleExtended("not.an.oid", dummyExt) },
 		"NilUnbind":           func(m *ldap.ServeMux) { m.HandleUnbind(nil) },
@@ -911,4 +912,79 @@ func TestServeMux_ConcurrentAccess(t *testing.T) {
 		}
 	})
 	wg.Wait()
+}
+
+func TestServeMux_TypedExtended(t *testing.T) {
+	t.Parallel()
+
+	logger, logBuf := newTestLogger()
+	var mux ldap.ServeMux
+	mux.HandleExtended(testExtOID, func(_ context.Context, req *testExtReq) (*testExtResp, error) {
+		switch req.Payload {
+		case "empty":
+			return nil, nil //nolint:nilnil // HandleExtended interprets (nil, nil) as ResultSuccess.
+		case "marshal-fail":
+			return &testExtResp{Fail: true}, nil
+		case "ldap-err":
+			return nil, ldap.Errorf(ldap.ResultUnwillingToPerform, "nope")
+		default:
+			return &testExtResp{Payload: "ok:" + req.Payload}, nil
+		}
+	})
+
+	tests := map[string]struct {
+		value    string
+		wantCode ldap.ResultCode
+		wantVal  string
+	}{
+		"Success": {
+			value:    "hi",
+			wantCode: ldap.ResultSuccess,
+			wantVal:  "ok:hi",
+		},
+		"NilRespReturnsSuccess": {
+			value:    "empty",
+			wantCode: ldap.ResultSuccess,
+		},
+		"DecodeErrorReturnsProtocolError": {
+			value:    "bad",
+			wantCode: ldap.ResultProtocolError,
+		},
+		"HandlerLDAPError": {
+			value:    "ldap-err",
+			wantCode: ldap.ResultUnwillingToPerform,
+		},
+		"MarshalErrorReturnsOther": {
+			value:    "marshal-fail",
+			wantCode: ldap.ResultOther,
+		},
+	}
+
+	ln := startServer(t, &ldap.Server{Handler: &mux, ErrorLog: logger})
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := dialServer(t, ln)
+			got := roundTrip(t, c, ldap.Message{
+				ID: 1,
+				Op: &ldap.ExtendedRequest{Name: testExtOID, Value: []byte(tc.value)},
+			})
+			er, ok := got.Op.(*ldap.ExtendedResponse)
+			if !ok {
+				t.Fatalf("response = %T, want *ExtendedResponse", got.Op)
+			}
+			if er.Code != tc.wantCode {
+				t.Fatalf("Code = %v, want %v (msg=%q)", er.Code, tc.wantCode, er.DiagnosticMessage)
+			}
+			if tc.wantVal != "" && string(er.Value) != tc.wantVal {
+				t.Fatalf("Value = %q, want %q", er.Value, tc.wantVal)
+			}
+		})
+	}
+
+	t.Cleanup(func() {
+		if !strings.Contains(logBuf.String(), "marshal failed") {
+			t.Errorf("ErrorLog = %q, want marshal failure logged", logBuf.String())
+		}
+	})
 }

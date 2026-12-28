@@ -212,6 +212,18 @@ func newMuxHandler(fn func(*muxContext, Message), opts ...HandleOption) muxHandl
 	return h
 }
 
+// ExtendedMarshaler is implemented by typed extended operation messages that
+// encode to an [*ExtendedRequest] or [*ExtendedResponse].
+type ExtendedMarshaler[T any] interface {
+	MarshalExtended() (*T, error)
+}
+
+// ExtendedUnmarshaler is implemented by pointers to typed extended operation
+// messages that decode from an [*ExtendedRequest] or [*ExtendedResponse].
+type ExtendedUnmarshaler[T any] interface {
+	UnmarshalExtended(v *T) error
+}
+
 // ServeMux routes LDAP requests to registered handler functions. The zero value
 // is ready to use.
 //
@@ -363,9 +375,25 @@ func (m *ServeMux) HandleCompare(fn func(ctx context.Context, req *CompareReques
 }
 
 // HandleExtended registers fn to handle [ExtendedRequest] messages with request
-// name oid. Returning (nil, nil) responds with [ResultSuccess]. HandleExtended
-// panics if oid is not a valid [OID] or if fn is nil.
-func (m *ServeMux) HandleExtended(oid OID, fn func(ctx context.Context, req *ExtendedRequest) (*ExtendedResponse, error), opts ...HandleOption) {
+// name oid. Decoding errors respond with [ResultProtocolError]. Returning (nil,
+// nil) responds with [ResultSuccess]. Response marshal errors are handled like
+// errors returned by fn. HandleExtended panics if oid is not a valid [OID] or
+// if fn is nil.
+func (m *ServeMux) HandleExtended[
+	Req, Resp any,
+	PReq interface {
+		*Req
+		ExtendedUnmarshaler[ExtendedRequest]
+	},
+	PResp interface {
+		*Resp
+		ExtendedMarshaler[ExtendedResponse]
+	},
+](
+	oid OID,
+	fn func(ctx context.Context, req PReq) (PResp, error),
+	opts ...HandleOption,
+) {
 	if !oid.IsValid() {
 		panic("ldap: invalid extended operation OID: " + string(oid))
 	}
@@ -373,12 +401,29 @@ func (m *ServeMux) HandleExtended(oid OID, fn func(ctx context.Context, req *Ext
 		panic("ldap: nil extended handler")
 	}
 	h := newMuxHandler(func(reqCtx *muxContext, msg Message) {
-		resp, err := fn(reqCtx, msg.Op.(*ExtendedRequest))
+		var req Req
+		if err := PReq(&req).UnmarshalExtended(msg.Op.(*ExtendedRequest)); err != nil {
+			reqCtx.writeResult(msg, &Error{
+				Code:              ResultProtocolError,
+				DiagnosticMessage: "malformed extended request",
+			})
+			return
+		}
+		resp, err := fn(reqCtx, PReq(&req))
 		if err != nil || resp == nil {
 			reqCtx.writeResult(msg, err)
 			return
 		}
-		reqCtx.writeResponse(msg, resp)
+		rawResp, err := resp.MarshalExtended()
+		if err != nil {
+			reqCtx.writeResult(msg, err)
+			return
+		}
+		if rawResp == nil {
+			reqCtx.writeResult(msg, nil)
+			return
+		}
+		reqCtx.writeResponse(msg, rawResp)
 	}, opts...)
 	m.mu.Lock()
 	if m.extended == nil {

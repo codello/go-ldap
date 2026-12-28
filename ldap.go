@@ -6,6 +6,8 @@
 package ldap
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -77,10 +79,81 @@ type URI string
 
 // Control carries extension data on an LDAP [Message] (RFC 4511,
 // section 4.1.11).
+//
+// Control is the wire representation of a control. In most cases using a typed
+// control value that implements [ControlMarshaler] and [ControlUnmarshaler]
+// will be more convenient. You can then use [LookupControl] and
+// [Control.Unmarshal] to find and decode a controls from their wire
+// representations.
 type Control struct {
 	Type     OID
 	Critical bool
 	Value    []byte
+}
+
+// ErrUnexpectedControl is returned by [ControlUnmarshaler.UnmarshalControl]
+// when the OID of a [Control] does not match the target control type.
+var ErrUnexpectedControl = errors.New("ldap: unexpected control")
+
+// ControlMarshaler is implemented by typed controls that encode to a [Control].
+// MarshalControl sets ctrl.Type to the control's OID and ctrl.Critical to the
+// control's (default) criticality.
+type ControlMarshaler interface {
+	MarshalControl() (ctrl Control, err error)
+}
+
+// ControlUnmarshaler is implemented by typed controls that decode from a
+// [Control]. UnmarshalControl returns [ErrUnexpectedControl] when ctrl does not
+// match the target control type, and validates ctrl.Critical and ctrl.Value per
+// the control's specification.
+type ControlUnmarshaler interface {
+	UnmarshalControl(ctrl Control) error
+}
+
+// MarshalControl implements [ControlMarshaler]. It returns c unchanged.
+func (c Control) MarshalControl() (Control, error) {
+	return c, nil
+}
+
+// Unmarshal decodes c into a value of type T.
+func (c Control) Unmarshal[T any, PT interface {
+	*T
+	ControlUnmarshaler
+}]() (T, error) {
+	var v T
+	if err := PT(&v).UnmarshalControl(c); err != nil {
+		var zero T
+		return zero, err
+	}
+	return v, nil
+}
+
+// LookupControl finds and decodes a control of type T in controls. Controls for
+// which [ControlUnmarshaler.UnmarshalControl] returns [ErrUnexpectedControl]
+// are skipped. LookupControl returns an error if more than one control matches
+// or if decoding fails.
+func LookupControl[T any, PT interface {
+	*T
+	ControlUnmarshaler
+}](controls []Control) (T, bool, error) {
+	var zero, result T
+	var ok bool
+	for _, ctrl := range controls {
+		var v T
+		err := PT(&v).UnmarshalControl(ctrl)
+		if errors.Is(err, ErrUnexpectedControl) {
+			continue
+		}
+		if err != nil {
+			return zero, false, err
+		}
+		if ok {
+			return zero, false, fmt.Errorf("ldap: duplicate control %s", ctrl.Type)
+		}
+		result = v
+		ok = true
+	}
+	return result, ok, nil
 }
 
 // CheckCriticalControls reports whether every critical control in controls has

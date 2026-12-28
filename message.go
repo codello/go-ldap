@@ -1,6 +1,7 @@
 package ldap
 
 import (
+	"errors"
 	"strconv"
 
 	"codello.dev/asn1"
@@ -266,17 +267,93 @@ type AbandonRequest struct {
 
 // ExtendedRequest invokes an extended operation identified by Name (RFC 4511,
 // section 4.12).
+//
+// Typed extended requests implement [ExtendedMarshaler] and
+// [ExtendedUnmarshaler] with ExtendedRequest as the type argument. Use
+// [ExtendedRequest.Unmarshal] to decode a request into a typed value.
 type ExtendedRequest struct {
 	Name  OID
 	Value []byte
 }
 
+// MarshalExtended implements [ExtendedMarshaler]. It returns r unchanged, or an
+// error if r is nil.
+func (r *ExtendedRequest) MarshalExtended() (*ExtendedRequest, error) {
+	if r == nil {
+		return nil, errors.New("ldap: nil extended request")
+	}
+	return r, nil
+}
+
+// UnmarshalExtended implements [ExtendedUnmarshaler]. It copies req into r, or
+// returns an error if req is nil.
+func (r *ExtendedRequest) UnmarshalExtended(req *ExtendedRequest) error {
+	if req == nil {
+		return errors.New("ldap: nil extended request")
+	}
+	*r = *req
+	return nil
+}
+
+// Unmarshal decodes r into a value of type *T.
+func (r *ExtendedRequest) Unmarshal[T any, PT interface {
+	*T
+	ExtendedUnmarshaler[ExtendedRequest]
+}]() (*T, error) {
+	if r == nil {
+		return nil, errors.New("ldap: nil extended request")
+	}
+	var v T
+	if err := PT(&v).UnmarshalExtended(r); err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
 // ExtendedResponse is the server response to an [ExtendedRequest] or an
 // unsolicited notification (RFC 4511, sections 4.12 and 4.4).
+//
+// Typed extended responses implement [ExtendedMarshaler] and
+// [ExtendedUnmarshaler] with ExtendedResponse as the type argument. Use
+// [ExtendedResponse.Unmarshal] to decode a response into a typed value.
 type ExtendedResponse struct {
 	Result
 	Name  OID
 	Value []byte
+}
+
+// MarshalExtended implements [ExtendedMarshaler]. It returns r unchanged, or an
+// error if r is nil.
+func (r *ExtendedResponse) MarshalExtended() (*ExtendedResponse, error) {
+	if r == nil {
+		return nil, errors.New("ldap: nil extended response")
+	}
+	return r, nil
+}
+
+// UnmarshalExtended implements [ExtendedUnmarshaler]. It copies resp into r, or
+// returns an error if resp is nil.
+func (r *ExtendedResponse) UnmarshalExtended(resp *ExtendedResponse) error {
+	if resp == nil {
+		return errors.New("ldap: nil extended response")
+	}
+	*r = *resp
+	return nil
+}
+
+// Unmarshal decodes r into a value of type *T.
+func (r *ExtendedResponse) Unmarshal[T any, PT interface {
+	*T
+	ExtendedUnmarshaler[ExtendedResponse]
+}]() (*T, error) {
+	if r == nil {
+		return nil, errors.New("ldap: nil extended response")
+	}
+	var v T
+	if err := PT(&v).UnmarshalExtended(r); err != nil {
+		return nil, err
+	}
+	return &v, nil
 }
 
 // IntermediateResponse carries intermediate information before a final
