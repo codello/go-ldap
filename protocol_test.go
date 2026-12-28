@@ -9,6 +9,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"codello.dev/asn1/ber"
 	"codello.dev/ldap"
@@ -525,6 +526,70 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 		if delCalled.Load() {
 			t.Fatal("pipelined plaintext DelRequest reached handler")
 		}
+	})
+
+	t.Run("AfterFinalResponse", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			releaseSearch := make(chan struct{})
+			tlsAfterCh := make(chan bool, 1)
+
+			srv := &ldap.Server{
+				TLSConfig: serverTLS.Clone(),
+				Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+					switch msg.Op.(type) {
+					case *ldap.SearchRequest:
+						_ = w.WriteResponse(&ldap.SearchResultDone{Code: ldap.ResultSuccess})
+						<-releaseSearch
+					case *ldap.DelRequest:
+						_, active := ldap.SessionFromContext(ctx).TLSConnectionState()
+						tlsAfterCh <- active
+						_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+					}
+				}),
+			}
+			c := dialServer(t, startServer(t, srv))
+
+			resp := roundTrip(t, c, ldap.Message{
+				ID: 1,
+				Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "objectClass"}},
+			})
+			if sr, ok := resp.Op.(*ldap.SearchResultDone); !ok || sr.Code != ldap.ResultSuccess {
+				t.Fatalf("Search response = %#v, want SearchResultDone(ResultSuccess)", resp.Op)
+			}
+
+			// Send StartTLS immediately while the search handler is still unwinding.
+			startTLSRespCh := make(chan ldap.Message, 1)
+			go func() {
+				startTLSRespCh <- roundTrip(t, c, ldap.Message{
+					ID: 2,
+					Op: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
+				})
+			}()
+			synctest.Wait()
+
+			select {
+			case early := <-startTLSRespCh:
+				t.Fatalf("StartTLS responded before unwinding handler exited: %#v", early)
+			default:
+			}
+
+			close(releaseSearch)
+
+			startTLSResp := <-startTLSRespCh
+			if er, ok := startTLSResp.Op.(*ldap.ExtendedResponse); !ok || er.Code != ldap.ResultSuccess || er.Name != ldap.OIDStartTLS {
+				t.Fatalf("StartTLS response = %#v, want ResultSuccess with OIDStartTLS", startTLSResp.Op)
+			}
+			upgradeClientTLS(t, c)
+
+			delResp := roundTrip(t, c, ldap.Message{ID: 3, Op: &ldap.DelRequest{Entry: "cn=after"}})
+			if dr, ok := delResp.Op.(*ldap.DelResponse); !ok || dr.Code != ldap.ResultSuccess {
+				t.Fatalf("Del after StartTLS = %#v, want ResultSuccess", delResp.Op)
+			}
+			if !<-tlsAfterCh {
+				t.Fatal("TLSConnectionState was false after StartTLS")
+			}
+		})
 	})
 }
 

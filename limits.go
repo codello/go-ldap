@@ -25,7 +25,7 @@ type Limits struct {
 	// session with [ResultProtocolError].
 	MaxMessageSize int
 
-	// MaxPending is the maximum number of concurrent requests allowed on a
+	// MaxPending is the maximum number of pending requests allowed on a
 	// session. Synchronous requests do not count toward this limit. Exceeding
 	// it disconnects the session with [ResultUnavailable].
 	MaxPending int

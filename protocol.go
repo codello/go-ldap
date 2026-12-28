@@ -56,7 +56,7 @@ func (p protocolHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Me
 		p.next.ServeLDAP(ctx, w, msg)
 	case *BindRequest:
 		sess.AbandonAll()
-		if err := sess.WaitInFlight(ctx); err != nil {
+		if err := sess.WaitHandlers(ctx); err != nil {
 			return
 		}
 		sess.SetAuthzID(AuthzID{})
@@ -128,6 +128,9 @@ func handleStartTLS(ctx context.Context, w ResponseWriter, sess *Session, req *E
 			DiagnosticMessage: "operations in progress",
 			Name:              OIDStartTLS,
 		})
+		return
+	}
+	if err := sess.WaitHandlers(ctx); err != nil {
 		return
 	}
 

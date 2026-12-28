@@ -133,7 +133,7 @@ func TestLimits_MaxPending(t *testing.T) {
 					<-ctx.Done()
 				case *ldap.AbandonRequest:
 					sess.Abandon(op.MessageID)
-					_ = sess.WaitInFlight(ctx)
+					_ = sess.WaitHandlers(ctx)
 				}
 			}),
 		}

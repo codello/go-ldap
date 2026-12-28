@@ -65,6 +65,100 @@ func TestResponseWriter_WriteResponse(t *testing.T) {
 	if !reflect.DeepEqual(respB, wantB) {
 		t.Fatalf("second response:\ngot:  %#v\nwant: %#v", respB, wantB)
 	}
+
+	t.Run("BlocksAfterFinalResponse", func(t *testing.T) {
+		t.Parallel()
+
+		type results struct {
+			entryAfterFinal error
+			doneAfterFinal  error
+			notifyAfter     error
+		}
+		resCh := make(chan results, 1)
+
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
+				if err := w.WriteResponse(&ldap.SearchResultEntry{ObjectName: "cn=a"}); err != nil {
+					t.Errorf("WriteResponse(entry) error = %v", err)
+				}
+				if err := w.WriteResponse(&ldap.SearchResultReference{URIs: []ldap.URI{"ldap://example.com"}}); err != nil {
+					t.Errorf("WriteResponse(ref) error = %v", err)
+				}
+				if err := w.WriteResponse(&ldap.IntermediateResponse{Name: "1.2.3.4"}); err != nil {
+					t.Errorf("WriteResponse(intermediate) error = %v", err)
+				}
+				if err := w.WriteResponse(&ldap.SearchResultDone{Code: ldap.ResultSuccess}); err != nil {
+					t.Errorf("WriteResponse(done) error = %v", err)
+				}
+				resCh <- results{
+					entryAfterFinal: w.WriteResponse(&ldap.SearchResultEntry{ObjectName: "cn=late"}),
+					doneAfterFinal:  w.WriteResponse(&ldap.SearchResultDone{Code: ldap.ResultSuccess}),
+					notifyAfter:     ldap.SessionFromContext(ctx).Notify(&ldap.ExtendedResponse{Code: ldap.ResultSuccess, Name: "1.2.3.5"}),
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}}})
+
+		if _, ok := mustRead(t, c).Op.(*ldap.SearchResultEntry); !ok {
+			t.Fatal("expected SearchResultEntry")
+		}
+		if _, ok := mustRead(t, c).Op.(*ldap.SearchResultReference); !ok {
+			t.Fatal("expected SearchResultReference")
+		}
+		if _, ok := mustRead(t, c).Op.(*ldap.IntermediateResponse); !ok {
+			t.Fatal("expected IntermediateResponse")
+		}
+		if _, ok := mustRead(t, c).Op.(*ldap.SearchResultDone); !ok {
+			t.Fatal("expected SearchResultDone")
+		}
+		notif := mustRead(t, c)
+		if er, ok := notif.Op.(*ldap.ExtendedResponse); !ok || notif.ID != 0 || er.Name != "1.2.3.5" {
+			t.Fatalf("notification = %#v, want unsolicited ExtendedResponse(1.2.3.5)", notif)
+		}
+
+		res := <-resCh
+		if res.entryAfterFinal == nil {
+			t.Error("WriteResponse(entry) after final response succeeded, want error")
+		}
+		if res.doneAfterFinal == nil {
+			t.Error("WriteResponse(done) after final response succeeded, want error")
+		}
+		if res.notifyAfter != nil {
+			t.Errorf("Notify after final response error = %v, want nil", res.notifyAfter)
+		}
+	})
+
+	t.Run("EncodeErrorAllowsFallbackFinalResponse", func(t *testing.T) {
+		t.Parallel()
+
+		errCh := make(chan [2]error, 1)
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, _ ldap.Message) {
+				// Non-nil empty Referral violates SIZE (1..MAX) during BER encoding.
+				encErr := w.WriteResponse(&ldap.DelResponse{
+					Code:     ldap.ResultReferral,
+					Referral: []ldap.URI{},
+				})
+				fallbackErr := w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultOther})
+				errCh <- [2]error{encErr, fallbackErr}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		resp := roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}})
+		if dr, ok := resp.Op.(*ldap.DelResponse); !ok || dr.Code != ldap.ResultOther {
+			t.Fatalf("response = %#v, want DelResponse(ResultOther)", resp.Op)
+		}
+		errs := <-errCh
+		if _, ok := errors.AsType[*ldap.EncodeError](errs[0]); !ok {
+			t.Fatalf("first WriteResponse error = %v, want *EncodeError", errs[0])
+		}
+		if errs[1] != nil {
+			t.Fatalf("fallback WriteResponse error = %v, want nil", errs[1])
+		}
+	})
 }
 
 func TestSession_Abandon(t *testing.T) {
@@ -167,7 +261,7 @@ func TestSession_Abandon(t *testing.T) {
 	})
 }
 
-func TestSession_WaitInFlight(t *testing.T) {
+func TestSession_WaitHandlers(t *testing.T) {
 	t.Parallel()
 
 	t.Run("IdleReturnsNil", func(t *testing.T) {
@@ -177,7 +271,7 @@ func TestSession_WaitInFlight(t *testing.T) {
 		srv := &ldap.Server{
 			DisableProtocolDefaults: true,
 			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
-				errCh <- ldap.SessionFromContext(ctx).WaitInFlight(ctx)
+				errCh <- ldap.SessionFromContext(ctx).WaitHandlers(ctx)
 				_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 			}),
 		}
@@ -185,7 +279,7 @@ func TestSession_WaitInFlight(t *testing.T) {
 		roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}}})
 
 		if err := <-errCh; err != nil {
-			t.Fatalf("WaitInFlight() while idle = %v, want nil", err)
+			t.Fatalf("WaitHandlers() while idle = %v, want nil", err)
 		}
 	})
 
@@ -208,7 +302,7 @@ func TestSession_WaitInFlight(t *testing.T) {
 				case *ldap.BindRequest:
 					inFlightBefore <- sess.InFlight()
 					sess.AbandonAll()
-					errCh <- sess.WaitInFlight(ctx)
+					errCh <- sess.WaitHandlers(ctx)
 					inFlightAfter <- sess.InFlight()
 					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 				}
@@ -221,7 +315,7 @@ func TestSession_WaitInFlight(t *testing.T) {
 
 		roundTrip(t, c, ldap.Message{ID: 2, Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}}})
 		if err := <-errCh; err != nil {
-			t.Fatalf("WaitInFlight() error = %v", err)
+			t.Fatalf("WaitHandlers() error = %v", err)
 		}
 		if before, after := <-inFlightBefore, <-inFlightAfter; before != 1 || after != 0 {
 			t.Fatalf("InFlight before/after = (%d, %d), want (1, 0)", before, after)
@@ -246,7 +340,7 @@ func TestSession_WaitInFlight(t *testing.T) {
 					case *ldap.BindRequest:
 						shortCtx, cancel := context.WithTimeout(ctx, time.Second)
 						defer cancel()
-						errCh <- sess.WaitInFlight(shortCtx)
+						errCh <- sess.WaitHandlers(shortCtx)
 						_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 					}
 				}),
@@ -259,7 +353,7 @@ func TestSession_WaitInFlight(t *testing.T) {
 
 			roundTrip(t, c, ldap.Message{ID: 2, Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}}})
 			if err := <-errCh; !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("WaitInFlight(shortCtx) = %v, want DeadlineExceeded", err)
+				t.Fatalf("WaitHandlers(shortCtx) = %v, want DeadlineExceeded", err)
 			}
 		})
 	})
@@ -282,7 +376,7 @@ func TestSession_WaitInFlight(t *testing.T) {
 						<-releaseSearch
 					case *ldap.BindRequest:
 						sessCh <- sess
-						waitErrCh <- sess.WaitInFlight(t.Context()) //nolint:contextcheck // Use t.Context so session close unblocks WaitInFlight rather than request cancellation.
+						waitErrCh <- sess.WaitHandlers(t.Context()) //nolint:contextcheck // Use t.Context so session close unblocks WaitHandlers rather than request cancellation.
 					}
 				}),
 			}
@@ -298,7 +392,7 @@ func TestSession_WaitInFlight(t *testing.T) {
 			_ = sess.Close()
 
 			if err := <-waitErrCh; !errors.Is(err, ldap.ErrSessionClosed) {
-				t.Fatalf("WaitInFlight() on closed session = %v, want ErrSessionClosed", err)
+				t.Fatalf("WaitHandlers() on closed session = %v, want ErrSessionClosed", err)
 			}
 		})
 	})
@@ -595,5 +689,52 @@ func TestSession_ProtocolErrors(t *testing.T) {
 
 		mustWrite(t, c, ldap.Message{ID: 7, Op: &ldap.DelRequest{Entry: "cn=b"}})
 		assertDisconnectNotice(t, c, ldap.ResultProtocolError)
+	})
+
+	t.Run("MessageIDReuseAfterFinalResponse", func(t *testing.T) {
+		t.Parallel()
+
+		releaseFirst := make(chan struct{})
+		firstExited := make(chan struct{})
+		secondStarted := make(chan struct{})
+		secondCause := make(chan error, 1)
+
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				op, ok := msg.Op.(*ldap.DelRequest)
+				if !ok {
+					return
+				}
+				switch op.Entry {
+				case "cn=first":
+					_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+					<-releaseFirst
+					close(firstExited)
+				case "cn=second":
+					close(secondStarted)
+					<-ctx.Done()
+					secondCause <- context.Cause(ctx)
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		resp := roundTrip(t, c, ldap.Message{ID: 7, Op: &ldap.DelRequest{Entry: "cn=first"}})
+		if dr, ok := resp.Op.(*ldap.DelResponse); !ok || dr.Code != ldap.ResultSuccess {
+			t.Fatalf("first response = %#v, want DelResponse(ResultSuccess)", resp.Op)
+		}
+
+		// Reuse message ID 7 while the first handler goroutine has not returned yet.
+		mustWrite(t, c, ldap.Message{ID: 7, Op: &ldap.DelRequest{Entry: "cn=second"}})
+		<-secondStarted
+
+		// Letting the first handler exit must not remove the second request from tracking.
+		close(releaseFirst)
+		<-firstExited
+
+		mustWrite(t, c, ldap.Message{ID: 8, Op: &ldap.AbandonRequest{MessageID: 7}})
+		if cause := <-secondCause; !errors.Is(cause, ldap.ErrRequestAbandoned) {
+			t.Fatalf("second request cause = %v, want ErrRequestAbandoned", cause)
+		}
 	})
 }
