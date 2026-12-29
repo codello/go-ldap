@@ -11,13 +11,11 @@ import (
 	"codello.dev/ldap/filter"
 )
 
-type filterWireCase struct {
-	val     filter.Filter
-	wire    []byte
-	wantErr error
-}
-
-var filterWireTests = map[string]filterWireCase{
+// filterWireTests holds filters and their encodings.
+var filterWireTests = map[string]struct {
+	val  filter.Filter
+	wire []byte
+}{
 	"Present": {
 		val:  &filter.Present{Attribute: "objectClass"},
 		wire: []byte{0x87, 0x0b, 'o', 'b', 'j', 'e', 'c', 't', 'C', 'l', 'a', 's', 's'},
@@ -87,95 +85,60 @@ var filterWireTests = map[string]filterWireCase{
 func TestFilter_Wire(t *testing.T) {
 	t.Parallel()
 
-	marshalOnly := map[string]filterWireCase{
-		"EmptyAnd":                  {val: &filter.And{}, wantErr: &ber.EncodeError{}},
-		"EmptyOr":                   {val: &filter.Or{}, wantErr: &ber.EncodeError{}},
-		"EmptySubstrings":           {val: &filter.Substrings{Attribute: "cn"}, wantErr: &ber.EncodeError{}},
-		"ExtensibleMatchNoRuleAttr": {val: &filter.ExtensibleMatch{Value: []byte("x")}, wantErr: &ber.EncodeError{}},
+	for name, tc := range filterWireTests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := ber.Marshal(&tc.val, ldap.EncodingOptions); err != nil || !bytes.Equal(got, tc.wire) {
+				t.Errorf("Marshal() = (% x, %v), want % x", got, err, tc.wire)
+			}
+			var got filter.Filter
+			if err := ber.Unmarshal(tc.wire, &got, ldap.EncodingOptions); err != nil || !reflect.DeepEqual(got, tc.val) {
+				t.Errorf("Unmarshal() = (%#v, %v), want %#v", got, err, tc.val)
+			}
+		})
 	}
 
-	unmarshalOnly := map[string]filterWireCase{
-		"InitialNotFirst": {
-			wire:    []byte{0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x81, 0x01, 'a', 0x80, 0x01, 'b'},
-			wantErr: &ber.StructuralError{},
-		},
-		"DuplicateInitial": {
-			wire:    []byte{0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x80, 0x01, 'a', 0x80, 0x01, 'b'},
-			wantErr: &ber.StructuralError{},
-		},
-		"AnyAfterFinal": {
-			wire:    []byte{0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x82, 0x01, 'a', 0x81, 0x01, 'b'},
-			wantErr: &ber.StructuralError{},
-		},
-		"DuplicateFinal": {
-			wire:    []byte{0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x82, 0x01, 'a', 0x82, 0x01, 'b'},
-			wantErr: &ber.StructuralError{},
-		},
-		"ExtensibleMatchNoRuleAttr": {
-			wire:    []byte{0xa9, 0x03, 0x83, 0x01, 'x'},
-			wantErr: &ber.StructuralError{},
-		},
-		// Not wrapping unknown filter tag [10] (0x8a).
-		"UnknownNestedAlternative": {
-			wire: []byte{0xa2, 0x03, 0x8a, 0x01, 0x00},
-			val:  &filter.Not{Filter: nil},
-		},
-	}
-
-	runMarshal := func(t *testing.T, tests map[string]filterWireCase) {
-		t.Helper()
-		for name, tc := range tests {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				f := tc.val
-				got, err := ber.Marshal(&f, ldap.EncodingOptions)
-				if tc.wantErr != nil {
-					if !errors.As(err, reflect.New(reflect.TypeOf(tc.wantErr)).Interface()) {
-						t.Errorf("Marshal() error = %v, want %T", err, tc.wantErr)
-					}
-					return
-				}
-				if err != nil {
-					t.Fatalf("Marshal() error = %v", err)
-				}
-				if !bytes.Equal(got, tc.wire) {
-					t.Errorf("Marshal() =\n  % x\nwant:\n  % x", got, tc.wire)
-				}
-			})
-		}
-	}
-
-	runUnmarshal := func(t *testing.T, tests map[string]filterWireCase) {
-		t.Helper()
-		for name, tc := range tests {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				var got filter.Filter
-				err := ber.Unmarshal(tc.wire, &got, ldap.EncodingOptions)
-				if tc.wantErr != nil {
-					if !errors.As(err, reflect.New(reflect.TypeOf(tc.wantErr)).Interface()) {
-						t.Errorf("Unmarshal() error = %v, want %T", err, tc.wantErr)
-					}
-					return
-				}
-				if err != nil {
-					t.Fatalf("Unmarshal() error = %v", err)
-				}
-				if !reflect.DeepEqual(got, tc.val) {
-					t.Errorf("Unmarshal() = %#v, want %#v", got, tc.val)
-				}
-			})
-		}
-	}
-
-	t.Run("Marshal", func(t *testing.T) {
+	t.Run("UnknownNestedAlternative", func(t *testing.T) {
 		t.Parallel()
-		runMarshal(t, filterWireTests)
-		runMarshal(t, marshalOnly)
+		// not [2] with the unknown filter alternative [10].
+		var got filter.Filter
+		err := ber.Unmarshal([]byte{0xa2, 0x03, 0x8a, 0x01, 0x00}, &got, ldap.EncodingOptions)
+		if want := (&filter.Not{}); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("Unmarshal() = (%#v, %v), want %#v", got, err, want)
+		}
 	})
-	t.Run("Unmarshal", func(t *testing.T) {
-		t.Parallel()
-		runUnmarshal(t, filterWireTests)
-		runUnmarshal(t, unmarshalOnly)
-	})
+
+	invalidValues := map[string]filter.Filter{
+		"EmptyAnd":                  &filter.And{},
+		"EmptyOr":                   &filter.Or{},
+		"EmptySubstrings":           &filter.Substrings{Attribute: "cn"},
+		"ExtensibleMatchNoRuleAttr": &filter.ExtensibleMatch{Value: []byte("x")},
+	}
+	for name, f := range invalidValues {
+		t.Run("InvalidMarshal/"+name, func(t *testing.T) {
+			t.Parallel()
+			_, err := ber.Marshal(&f, ldap.EncodingOptions)
+			if _, ok := errors.AsType[*ber.EncodeError](err); !ok {
+				t.Errorf("Marshal() error = %v, want *ber.EncodeError", err)
+			}
+		})
+	}
+
+	invalidWires := map[string][]byte{
+		"InitialNotFirst":           {0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x81, 0x01, 'a', 0x80, 0x01, 'b'},
+		"DuplicateInitial":          {0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x80, 0x01, 'a', 0x80, 0x01, 'b'},
+		"AnyAfterFinal":             {0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x82, 0x01, 'a', 0x81, 0x01, 'b'},
+		"DuplicateFinal":            {0xa4, 0x0c, 0x04, 0x02, 'c', 'n', 0x30, 0x06, 0x82, 0x01, 'a', 0x82, 0x01, 'b'},
+		"ExtensibleMatchNoRuleAttr": {0xa9, 0x03, 0x83, 0x01, 'x'},
+	}
+	for name, wire := range invalidWires {
+		t.Run("InvalidUnmarshal/"+name, func(t *testing.T) {
+			t.Parallel()
+			var got filter.Filter
+			err := ber.Unmarshal(wire, &got, ldap.EncodingOptions)
+			if _, ok := errors.AsType[*ber.StructuralError](err); !ok {
+				t.Errorf("Unmarshal() = (%#v, %v), want *ber.StructuralError", got, err)
+			}
+		})
+	}
 }

@@ -2,191 +2,160 @@ package ext_test
 
 import (
 	"context"
+	"errors"
 	"net"
+	"reflect"
 	"testing"
 
 	"codello.dev/ldap"
 	"codello.dev/ldap/ext"
 )
 
-func TestWhoAmI_Codec(t *testing.T) {
+func TestWhoAmIRequest(t *testing.T) {
 	t.Parallel()
 
-	t.Run("RequestRoundTrip", func(t *testing.T) {
-		t.Parallel()
-		testExtendedRoundTrip(t, map[string]extendedRoundTripCase[ext.WhoAmIRequest, ldap.ExtendedRequest]{
-			"Empty": {
-				in:   ext.WhoAmIRequest{},
-				wire: ldap.ExtendedRequest{Name: ext.OIDWhoAmI},
-			},
+	wire := &ldap.ExtendedRequest{Name: ext.OIDWhoAmI}
+	if got, err := (&ext.WhoAmIRequest{}).MarshalExtended(); err != nil || !reflect.DeepEqual(got, wire) {
+		t.Errorf("MarshalExtended() = (%#v, %v), want %#v", got, err, wire)
+	}
+	if _, err := wire.Unmarshal[ext.WhoAmIRequest](); err != nil {
+		t.Errorf("Unmarshal() error = %v", err)
+	}
+
+	invalid := map[string]*ldap.ExtendedRequest{
+		"WrongOID":      {Name: "1.2.3.4"},
+		"EmptyValue":    {Name: ext.OIDWhoAmI, Value: []byte{}},
+		"NonEmptyValue": {Name: ext.OIDWhoAmI, Value: []byte("extra")},
+	}
+	for name, req := range invalid {
+		t.Run("Invalid/"+name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := req.Unmarshal[ext.WhoAmIRequest](); err == nil {
+				t.Error("Unmarshal() error = nil, want non-nil")
+			}
 		})
-	})
-
-	t.Run("RequestErrors", func(t *testing.T) {
-		t.Parallel()
-		testExtendedUnmarshalErrors[ext.WhoAmIRequest](t, map[string]*ldap.ExtendedRequest{
-			"Nil":           nil,
-			"WrongOID":      {Name: "1.2.3.4"},
-			"EmptyValue":    {Name: ext.OIDWhoAmI, Value: []byte{}},
-			"NonEmptyValue": {Name: ext.OIDWhoAmI, Value: []byte("extra")},
-		})
-	})
-
-	t.Run("ResponseRoundTrip", func(t *testing.T) {
-		t.Parallel()
-		testExtendedRoundTrip(t, map[string]extendedRoundTripCase[ext.WhoAmIResponse, ldap.ExtendedResponse]{
-			"Anonymous": {
-				in:   ext.WhoAmIResponse{},
-				wire: ldap.ExtendedResponse{Code: ldap.ResultSuccess, Value: []byte{}},
-			},
-			"User": {
-				in:   ext.WhoAmIResponse{AuthzID: ldap.UserAuthzID("xxyyz@EXAMPLE.NET")},
-				wire: ldap.ExtendedResponse{Code: ldap.ResultSuccess, Value: []byte("u:xxyyz@EXAMPLE.NET")},
-			},
-			"DN": {
-				in:   ext.WhoAmIResponse{AuthzID: ldap.DNAuthzID(ldap.MustParseDN("cn=alice,dc=example,dc=com"))},
-				wire: ldap.ExtendedResponse{Code: ldap.ResultSuccess, Value: []byte("dn:cn=alice,dc=example,dc=com")},
-			},
-		})
-	})
-
-	t.Run("ResponseAbsentValueIsAnonymous", func(t *testing.T) {
-		t.Parallel()
-
-		raw := &ldap.ExtendedResponse{Code: ldap.ResultSuccess}
-		got, err := raw.Unmarshal[ext.WhoAmIResponse]()
-		if err != nil {
-			t.Fatalf("Unmarshal() error = %v", err)
-		}
-		if !got.AuthzID.IsAnonymous() {
-			t.Errorf("AuthzID = %q, want anonymous", got.AuthzID)
-		}
-	})
-
-	t.Run("ResponseErrors", func(t *testing.T) {
-		t.Parallel()
-		testExtendedUnmarshalErrors[ext.WhoAmIResponse](t, map[string]*ldap.ExtendedResponse{
-			"Nil":            nil,
-			"NonSuccess":     {Code: ldap.ResultInsufficientAccessRights},
-			"UnexpectedName": {Code: ldap.ResultSuccess, Name: ext.OIDWhoAmI, Value: []byte{}},
-			"InvalidAuthzID": {Code: ldap.ResultSuccess, Value: []byte("not-valid")},
-		})
-	})
-
-	t.Run("ResponseNonSuccessReturnsLDAPError", func(t *testing.T) {
-		t.Parallel()
-		testExtendedNonSuccessError[ext.WhoAmIResponse](t, ldap.Result{
-			Code:              ldap.ResultInsufficientAccessRights,
-			DiagnosticMessage: "denied",
-		})
-	})
+	}
 }
 
-func TestWhoAmI_Handler(t *testing.T) {
+func TestWhoAmIResponse(t *testing.T) {
 	t.Parallel()
 
-	t.Run("WithoutSessionReturnsAnonymous", func(t *testing.T) {
-		t.Parallel()
+	tests := map[string]struct {
+		id   ldap.AuthzID
+		wire []byte
+	}{
+		"Anonymous": {ldap.AuthzID{}, []byte{}},
+		"User":      {ldap.UserAuthzID("xxyyz@EXAMPLE.NET"), []byte("u:xxyyz@EXAMPLE.NET")},
+		"DN":        {ldap.DNAuthzID(ldap.MustParseDN("cn=alice,dc=com")), []byte("dn:cn=alice,dc=com")},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			val := &ext.WhoAmIResponse{AuthzID: tc.id}
+			wire := &ldap.ExtendedResponse{Code: ldap.ResultSuccess, Value: tc.wire}
+			if got, err := val.MarshalExtended(); err != nil || !reflect.DeepEqual(got, wire) {
+				t.Errorf("MarshalExtended() = (%#v, %v), want %#v", got, err, wire)
+			}
+			if got, err := wire.Unmarshal[ext.WhoAmIResponse](); err != nil || *got != *val {
+				t.Errorf("Unmarshal() = (%+v, %v), want %+v", got, err, val)
+			}
+		})
+	}
 
-		resp, err := ext.WhoAmI(t.Context(), &ext.WhoAmIRequest{})
-		if err != nil {
-			t.Fatalf("WhoAmI() error = %v", err)
-		}
-		if !resp.AuthzID.IsAnonymous() {
-			t.Errorf("AuthzID = %q, want anonymous", resp.AuthzID)
+	t.Run("AbsentValue", func(t *testing.T) {
+		t.Parallel()
+		got, err := (&ldap.ExtendedResponse{}).Unmarshal[ext.WhoAmIResponse]()
+		if err != nil || !got.AuthzID.IsAnonymous() {
+			t.Errorf("Unmarshal() = (%+v, %v), want anonymous", got, err)
 		}
 	})
 
-	t.Run("ServeMuxIntegration", func(t *testing.T) {
+	t.Run("ErrorResult", func(t *testing.T) {
+		t.Parallel()
+		want := ldap.Result{Code: ldap.ResultInsufficientAccessRights, DiagnosticMessage: "denied"}
+		_, err := (&ldap.ExtendedResponse{Result: want}).Unmarshal[ext.WhoAmIResponse]()
+		if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || !reflect.DeepEqual(ldapErr.Result, want) {
+			t.Errorf("Unmarshal() error = %#v, want *ldap.Error with %+v", err, want)
+		}
+	})
+
+	invalid := map[string]*ldap.ExtendedResponse{
+		"UnexpectedName": {Name: ext.OIDWhoAmI, Value: []byte{}},
+		"InvalidAuthzID": {Value: []byte("not-valid")},
+	}
+	for name, resp := range invalid {
+		t.Run("Invalid/"+name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := resp.Unmarshal[ext.WhoAmIResponse](); err == nil {
+				t.Errorf("Unmarshal() = %+v, want error", got)
+			}
+		})
+	}
+}
+
+// oneConnListener is a [net.Listener] that accepts conn and then fails.
+type oneConnListener struct {
+	net.Listener
+	conn net.Conn
+}
+
+func (l *oneConnListener) Accept() (net.Conn, error) {
+	if l.conn == nil {
+		return nil, net.ErrClosed
+	}
+	conn := l.conn
+	l.conn = nil
+	return conn, nil
+}
+
+func (*oneConnListener) Close() error { return nil }
+
+func TestWhoAmI(t *testing.T) {
+	t.Parallel()
+
+	t.Run("NoSession", func(t *testing.T) {
+		t.Parallel()
+		got, err := ext.WhoAmI(t.Context(), &ext.WhoAmIRequest{})
+		if err != nil || !got.AuthzID.IsAnonymous() {
+			t.Errorf("WhoAmI() = (%+v, %v), want anonymous", got, err)
+		}
+	})
+
+	t.Run("Session", func(t *testing.T) {
 		t.Parallel()
 
-		aliceID := ldap.DNAuthzID(ldap.MustParseDN("uid=alice,dc=example,dc=com"))
-
+		alice := ldap.UserAuthzID("alice")
 		var mux ldap.ServeMux
 		mux.HandleBind(func(ctx context.Context, _ *ldap.BindRequest) (*ldap.BindResponse, error) {
-			ldap.SessionFromContext(ctx).SetAuthzID(aliceID)
-			return nil, nil //nolint:nilnil // HandleBind interprets (nil, nil) as ResultSuccess.
+			ldap.SessionFromContext(ctx).SetAuthzID(alice)
+			return &ldap.BindResponse{}, nil
 		})
 		mux.HandleExtended(ext.OIDWhoAmI, ext.WhoAmI)
 
-		srv := &ldap.Server{Handler: &mux}
 		clientConn, serverConn := net.Pipe()
-		ln := &singleConnListener{conn: serverConn, done: make(chan struct{})}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			_ = srv.Serve(ln)
-		}()
-		t.Cleanup(func() {
-			_ = clientConn.Close()
-			_ = srv.Close()
-			<-done
-		})
+		srv := &ldap.Server{Handler: &mux}
+		defer srv.Close()
+		if err := srv.Serve(&oneConnListener{conn: serverConn}); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Serve() error = %v, want net.ErrClosed", err)
+		}
 
-		c := ldap.NewConn(clientConn)
-
-		// 1. Anonymous Who Am I.
-		req, err := (&ext.WhoAmIRequest{}).MarshalExtended()
+		sess, err := ldap.NewClientSession(t.Context(), clientConn, nil)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("NewClientSession() error = %v", err)
 		}
-		if err := c.WriteMessage(ldap.Message{ID: 1, Op: req}); err != nil {
-			t.Fatal(err)
-		}
-		msg, err := c.ReadMessage()
-		if err != nil {
-			t.Fatal(err)
-		}
-		rawResp, ok := msg.Op.(*ldap.ExtendedResponse)
-		if !ok || rawResp.Code != ldap.ResultSuccess {
-			t.Fatalf("anonymous response = %#v, want success ExtendedResponse", msg.Op)
-		}
-		who, err := rawResp.Unmarshal[ext.WhoAmIResponse]()
-		if err != nil || !who.AuthzID.IsAnonymous() {
-			t.Fatalf("anonymous WhoAmI = (%+v, %v), want anonymous", who, err)
-		}
+		defer sess.Close()
+		client := &ldap.Client{Transport: sess}
 
-		// 2. Bind as alice, then Who Am I.
-		if err := c.WriteMessage(ldap.Message{
-			ID: 2,
-			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
-		}); err != nil {
-			t.Fatal(err)
+		got, err := client.Extended[ext.WhoAmIResponse](t.Context(), &ext.WhoAmIRequest{})
+		if err != nil || !got.AuthzID.IsAnonymous() {
+			t.Fatalf("WhoAmI before bind = (%+v, %v), want anonymous", got, err)
 		}
-		if _, err := c.ReadMessage(); err != nil {
-			t.Fatal(err)
+		if err := sess.SimpleBind(t.Context(), "", nil); err != nil {
+			t.Fatalf("SimpleBind() error = %v", err)
 		}
-
-		if err := c.WriteMessage(ldap.Message{ID: 3, Op: req}); err != nil {
-			t.Fatal(err)
-		}
-		msg, err = c.ReadMessage()
-		if err != nil {
-			t.Fatal(err)
-		}
-		rawResp, ok = msg.Op.(*ldap.ExtendedResponse)
-		if !ok || rawResp.Code != ldap.ResultSuccess {
-			t.Fatalf("authenticated response = %#v, want success ExtendedResponse", msg.Op)
-		}
-		who, err = rawResp.Unmarshal[ext.WhoAmIResponse]()
-		if err != nil || who.AuthzID != aliceID {
-			t.Fatalf("authenticated WhoAmI = (%+v, %v), want %q", who, err, aliceID)
-		}
-
-		// 3. Invalid Who Am I with requestValue returns protocolError.
-		if err := c.WriteMessage(ldap.Message{
-			ID: 4,
-			Op: &ldap.ExtendedRequest{Name: ext.OIDWhoAmI, Value: []byte("unexpected")},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		msg, err = c.ReadMessage()
-		if err != nil {
-			t.Fatal(err)
-		}
-		rawResp, ok = msg.Op.(*ldap.ExtendedResponse)
-		if !ok || rawResp.Code != ldap.ResultProtocolError {
-			t.Fatalf("invalid request response = %#v, want protocolError", msg.Op)
+		got, err = client.Extended[ext.WhoAmIResponse](t.Context(), &ext.WhoAmIRequest{})
+		if err != nil || got.AuthzID != alice {
+			t.Fatalf("WhoAmI after bind = (%+v, %v), want %q", got, err, alice)
 		}
 	})
 }

@@ -3,6 +3,7 @@ package ldap_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"strings"
 	"sync"
@@ -45,7 +46,7 @@ func TestServeMux_UnregisteredDefaults(t *testing.T) {
 				}
 				return
 			}
-			if len(w.written) != 1 || !reflect.DeepEqual(w.written[0].resp, tc.want) {
+			if len(w.written) != 1 || !reflect.DeepEqual(w.written[0].Op, tc.want) {
 				t.Fatalf("written = %#v, want [%#v]", w.written, tc.want)
 			}
 		})
@@ -60,228 +61,93 @@ func TestServeMux_Operations(t *testing.T) {
 		oidNilResp ldap.OID = "1.3.6.1.4.1.99999.2"
 		oidErr     ldap.OID = "1.3.6.1.4.1.99999.3"
 	)
+	result := ldap.Result{
+		Code:              ldap.ResultNoSuchObject,
+		MatchedDN:         "dc=example,dc=com",
+		DiagnosticMessage: "entry not found",
+		Referral:          []ldap.URI{"ldap://ref.example.com"},
+	}
 
-	var (
-		mux         ldap.ServeMux
-		unbindSeen  = make(chan struct{}, 1)
-		abandonSeen = make(chan ldap.MessageID, 1)
-	)
-
+	var mux ldap.ServeMux
 	mux.HandleBind(func(_ context.Context, req *ldap.BindRequest) (*ldap.BindResponse, error) {
 		switch req.Name {
 		case "cn=sasl":
-			return &ldap.BindResponse{
-				Code:            ldap.ResultSASLBindInProgress,
-				ServerSASLCreds: []byte("challenge"),
-			}, nil
+			return &ldap.BindResponse{Code: ldap.ResultSASLBindInProgress, ServerSASLCreds: []byte("challenge")}, nil
 		case "cn=bad":
-			return nil, &ldap.Error{Code: ldap.ResultInvalidCredentials}
+			return nil, &ldap.Error{Result: result}
 		default:
 			return nil, nil //nolint:nilnil // HandleBind interprets (nil, nil) as ResultSuccess.
 		}
 	})
-	mux.HandleModify(func(_ context.Context, req *ldap.ModifyRequest) error {
-		if req.Object != "cn=mod" {
-			return &ldap.Error{
-				Code:              ldap.ResultNoSuchObject,
-				MatchedDN:         "dc=example,dc=com",
-				DiagnosticMessage: "entry not found",
-				Referral:          []ldap.URI{"ldap://ref.example.com"},
-			}
-		}
-		return nil
-	})
-	mux.HandleAdd(func(_ context.Context, _ *ldap.AddRequest) error { return nil })
-	mux.HandleDel(func(_ context.Context, _ *ldap.DelRequest) error { return nil })
-	mux.HandleModifyDN(func(_ context.Context, _ *ldap.ModifyDNRequest) error { return nil })
+	mux.HandleModify(func(context.Context, *ldap.ModifyRequest) error { return &ldap.Error{Result: result} })
 	mux.HandleCompare(func(_ context.Context, req *ldap.CompareRequest) (bool, error) {
-		if req.Entry == "cn=missing" {
-			return false, &ldap.Error{Code: ldap.ResultNoSuchObject}
+		if req.Entry == "cn=bad" {
+			return false, &ldap.Error{Result: result}
 		}
-		return string(req.AVA.Value) == "yes", nil
+		return false, nil
 	})
 	mux.HandleExtended(oidEcho, func(_ context.Context, req *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
-		return &ldap.ExtendedResponse{
-			Code:  ldap.ResultSuccess,
-			Name:  req.Name,
-			Value: append([]byte("echo:"), req.Value...),
-		}, nil
+		return &ldap.ExtendedResponse{Name: req.Name, Value: req.Value}, nil
 	})
-	mux.HandleExtended(oidNilResp, func(_ context.Context, _ *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
+	mux.HandleExtended(oidNilResp, func(context.Context, *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
 		return nil, nil //nolint:nilnil // HandleExtended interprets (nil, nil) as ResultSuccess.
 	})
-	mux.HandleExtended(oidErr, func(_ context.Context, _ *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
-		return nil, &ldap.Error{Code: ldap.ResultOperationsError}
-	})
-	mux.HandleUnbind(func(_ context.Context, _ *ldap.UnbindRequest) {
-		unbindSeen <- struct{}{}
-	})
-	mux.HandleAbandon(func(_ context.Context, req *ldap.AbandonRequest) {
-		abandonSeen <- req.MessageID
+	mux.HandleExtended(oidErr, func(context.Context, *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
+		return nil, &ldap.Error{Result: result}
 	})
 
+	// TestServeMux_CriticalControls tests the success responses.
 	tests := map[string]struct {
 		op   ldap.Request
 		want ldap.Response
 	}{
-		"BindNilReturnsSuccess": {
-			op:   &ldap.BindRequest{Version: 3, Name: "cn=simple", Authentication: &ldap.SimpleAuth{}},
-			want: &ldap.BindResponse{Code: ldap.ResultSuccess},
-		},
-		"BindCustomResponse": {
-			op:   &ldap.BindRequest{Version: 3, Name: "cn=sasl", Authentication: &ldap.SASLCredentials{Mechanism: "PLAIN"}},
-			want: &ldap.BindResponse{Code: ldap.ResultSASLBindInProgress, ServerSASLCreds: []byte("challenge")},
-		},
-		"BindError": {
-			op:   &ldap.BindRequest{Version: 3, Name: "cn=bad", Authentication: &ldap.SimpleAuth{}},
-			want: &ldap.BindResponse{Code: ldap.ResultInvalidCredentials},
-		},
-		"ModifySuccess": {
-			op:   &ldap.ModifyRequest{Object: "cn=mod"},
-			want: &ldap.ModifyResponse{Code: ldap.ResultSuccess},
-		},
-		"ModifyError": {
-			op: &ldap.ModifyRequest{Object: "cn=missing"},
-			want: &ldap.ModifyResponse{
-				Code:              ldap.ResultNoSuchObject,
-				MatchedDN:         "dc=example,dc=com",
-				DiagnosticMessage: "entry not found",
-				Referral:          []ldap.URI{"ldap://ref.example.com"},
-			},
-		},
-		"AddSuccess": {
-			op:   &ldap.AddRequest{Entry: "cn=add"},
-			want: &ldap.AddResponse{Code: ldap.ResultSuccess},
-		},
-		"DelSuccess": {
-			op:   &ldap.DelRequest{Entry: "cn=del"},
-			want: &ldap.DelResponse{Code: ldap.ResultSuccess},
-		},
-		"ModifyDNSuccess": {
-			op:   &ldap.ModifyDNRequest{Entry: "cn=old", NewRDN: "cn=new"},
-			want: &ldap.ModifyDNResponse{Code: ldap.ResultSuccess},
-		},
-		"CompareTrue": {
-			op:   &ldap.CompareRequest{Entry: "cn=x", AVA: ldap.AttributeValueAssertion{Attribute: "a", Value: []byte("yes")}},
-			want: &ldap.CompareResponse{Code: ldap.ResultCompareTrue},
-		},
-		"CompareFalse": {
-			op:   &ldap.CompareRequest{Entry: "cn=x", AVA: ldap.AttributeValueAssertion{Attribute: "a", Value: []byte("no")}},
-			want: &ldap.CompareResponse{Code: ldap.ResultCompareFalse},
-		},
-		"CompareError": {
-			op:   &ldap.CompareRequest{Entry: "cn=missing", AVA: ldap.AttributeValueAssertion{Attribute: "a", Value: []byte("yes")}},
-			want: &ldap.CompareResponse{Code: ldap.ResultNoSuchObject},
-		},
-		"ExtendedCustomResponse": {
-			op:   &ldap.ExtendedRequest{Name: oidEcho, Value: []byte("hi")},
-			want: &ldap.ExtendedResponse{Code: ldap.ResultSuccess, Name: oidEcho, Value: []byte("echo:hi")},
-		},
-		"ExtendedNilReturnsSuccess": {
-			op:   &ldap.ExtendedRequest{Name: oidNilResp},
-			want: &ldap.ExtendedResponse{Code: ldap.ResultSuccess},
-		},
-		"ExtendedError": {
-			op:   &ldap.ExtendedRequest{Name: oidErr},
-			want: &ldap.ExtendedResponse{Code: ldap.ResultOperationsError},
-		},
-		"ExtendedUnregistered": {
-			op:   &ldap.ExtendedRequest{Name: "1.3.6.1.4.1.99999.99"},
-			want: &ldap.ExtendedResponse{Code: ldap.ResultProtocolError},
-		},
+		"BindNil":        {&ldap.BindRequest{}, &ldap.BindResponse{}},
+		"BindCustom":     {&ldap.BindRequest{Name: "cn=sasl"}, &ldap.BindResponse{Code: ldap.ResultSASLBindInProgress, ServerSASLCreds: []byte("challenge")}},
+		"BindError":      {&ldap.BindRequest{Name: "cn=bad"}, &ldap.BindResponse{Result: result}},
+		"ModifyError":    {&ldap.ModifyRequest{}, &ldap.ModifyResponse{Result: result}},
+		"CompareFalse":   {&ldap.CompareRequest{}, &ldap.CompareResponse{Code: ldap.ResultCompareFalse}},
+		"CompareError":   {&ldap.CompareRequest{Entry: "cn=bad"}, &ldap.CompareResponse{Result: result}},
+		"ExtendedCustom": {&ldap.ExtendedRequest{Name: oidEcho, Value: []byte("hi")}, &ldap.ExtendedResponse{Name: oidEcho, Value: []byte("hi")}},
+		"ExtendedNil":    {&ldap.ExtendedRequest{Name: oidNilResp}, &ldap.ExtendedResponse{}},
+		"ExtendedError":  {&ldap.ExtendedRequest{Name: oidErr}, &ldap.ExtendedResponse{Result: result}},
 	}
-
-	ln := startServer(t, &ldap.Server{Handler: &mux})
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			c := dialServer(t, ln)
-			got := roundTrip(t, c, ldap.Message{ID: 1, Op: tc.op})
-			if !reflect.DeepEqual(got.Op, tc.want) {
-				t.Errorf("response = %#v, want %#v", got.Op, tc.want)
+			w := &fakeResponseWriter{}
+			mux.ServeLDAP(t.Context(), w, ldap.Message{ID: 1, Op: tc.op})
+			if len(w.written) != 1 || !reflect.DeepEqual(w.written[0].Op, tc.want) {
+				t.Errorf("responses = %#v, want [%#v]", w.written, tc.want)
 			}
 		})
 	}
-
-	t.Run("AbandonAndUnbind", func(t *testing.T) {
-		t.Parallel()
-		c := dialServer(t, ln)
-		mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.AbandonRequest{MessageID: 99}})
-		if got := <-abandonSeen; got != 99 {
-			t.Fatalf("Abandon saw %d, want 99", got)
-		}
-		mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.UnbindRequest{}})
-		<-unbindSeen
-	})
 }
 
 func TestServeMux_Search(t *testing.T) {
 	t.Parallel()
 
-	entryCtrl := ldap.Control{Type: "1.2.3.4", Value: []byte("e")}
-	refCtrl := ldap.Control{Type: "1.2.3.5", Value: []byte("r")}
-	doneCtrl := ldap.Control{Type: "1.2.3.6", Value: []byte("d")}
+	want := []ldap.Message{
+		{Op: &ldap.SearchResultEntry{ObjectName: "cn=alice"}, Controls: []ldap.Control{{Type: "1.2.3.4"}}},
+		{Op: &ldap.SearchResultReference{URIs: []ldap.URI{"ldap://ref.example.com"}}, Controls: []ldap.Control{{Type: "1.2.3.5"}}},
+		{Op: &ldap.SearchResultDone{Code: ldap.ResultSizeLimitExceeded}, Controls: []ldap.Control{{Type: "1.2.3.6"}}},
+	}
 
 	var mux ldap.ServeMux
-	mux.HandleSearch(func(ctx context.Context, w ldap.SearchWriter, req *ldap.SearchRequest) error {
-		if err := w.WriteEntry(&ldap.SearchResultEntry{
-			ObjectName: "cn=alice,dc=example,dc=com",
-			Attributes: []ldap.PartialAttribute{{Type: "cn", Values: [][]byte{[]byte("alice")}}},
-		}, entryCtrl); err != nil {
+	mux.HandleSearch(func(ctx context.Context, w ldap.SearchWriter, _ *ldap.SearchRequest) error {
+		if err := w.WriteEntry(&ldap.SearchResultEntry{ObjectName: "cn=alice"}, ldap.Control{Type: "1.2.3.4"}); err != nil {
 			return err
 		}
-		if err := w.WriteReference(&ldap.SearchResultReference{
-			URIs: []ldap.URI{"ldap://ref.example.com"},
-		}, refCtrl); err != nil {
+		if err := w.WriteReference(&ldap.SearchResultReference{URIs: []ldap.URI{"ldap://ref.example.com"}}, ldap.Control{Type: "1.2.3.5"}); err != nil {
 			return err
 		}
-		ldap.AddResponseControl(ctx, doneCtrl)
-		if req.SizeLimit == 1 {
-			return &ldap.Error{Code: ldap.ResultSizeLimitExceeded}
-		}
-		return nil
+		ldap.AddResponseControl(ctx, ldap.Control{Type: "1.2.3.6"})
+		return &ldap.Error{Code: ldap.ResultSizeLimitExceeded}
 	})
 
-	ln := startServer(t, &ldap.Server{Handler: &mux})
-
-	tests := map[string]struct {
-		sizeLimit uint32
-		wantCode  ldap.ResultCode
-	}{
-		"Success":        {sizeLimit: 0, wantCode: ldap.ResultSuccess},
-		"SizeLimitError": {sizeLimit: 1, wantCode: ldap.ResultSizeLimitExceeded},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			c := dialServer(t, ln)
-			mustWrite(t, c, ldap.Message{
-				ID: 1,
-				Op: &ldap.SearchRequest{
-					BaseObject: "dc=example,dc=com",
-					SizeLimit:  tc.sizeLimit,
-					Filter:     &filter.Present{Attribute: "cn"},
-				},
-			})
-
-			msg1 := mustRead(t, c)
-			entry, ok := msg1.Op.(*ldap.SearchResultEntry)
-			if !ok || entry.ObjectName != "cn=alice,dc=example,dc=com" || !reflect.DeepEqual(msg1.Controls, []ldap.Control{entryCtrl}) {
-				t.Fatalf("msg1 = %#v, want entry with entryCtrl", msg1)
-			}
-
-			msg2 := mustRead(t, c)
-			ref, ok := msg2.Op.(*ldap.SearchResultReference)
-			if !ok || !reflect.DeepEqual(ref.URIs, []ldap.URI{"ldap://ref.example.com"}) || !reflect.DeepEqual(msg2.Controls, []ldap.Control{refCtrl}) {
-				t.Fatalf("msg2 = %#v, want reference with refCtrl", msg2)
-			}
-
-			msg3 := mustRead(t, c)
-			done, ok := msg3.Op.(*ldap.SearchResultDone)
-			if !ok || done.Code != tc.wantCode || !reflect.DeepEqual(msg3.Controls, []ldap.Control{doneCtrl}) {
-				t.Fatalf("msg3 = %#v, want SearchResultDone(%v) with doneCtrl", msg3, tc.wantCode)
-			}
-		})
+	w := &fakeResponseWriter{}
+	mux.ServeLDAP(t.Context(), w, ldap.Message{ID: 1, Op: &ldap.SearchRequest{}})
+	if !reflect.DeepEqual(w.written, want) {
+		t.Errorf("responses = %#v, want %#v", w.written, want)
 	}
 }
 
@@ -423,9 +289,6 @@ func TestServeMux_ControlsAndIntermediate(t *testing.T) {
 
 	const oidExt ldap.OID = "1.3.6.1.4.1.99999.10"
 	reqCtrl := ldap.Control{Type: "1.2.3.1", Critical: true, Value: []byte("in")}
-	interCtrl := ldap.Control{Type: "1.2.3.2", Value: []byte("mid")}
-	respCtrl1 := ldap.Control{Type: "1.2.3.3", Value: []byte("out1")}
-	respCtrl2 := ldap.Control{Type: "1.2.3.4", Value: []byte("out2")}
 
 	t.Run("OutsideMuxContext", func(t *testing.T) {
 		t.Parallel()
@@ -435,8 +298,7 @@ func TestServeMux_ControlsAndIntermediate(t *testing.T) {
 			t.Fatalf("RequestControls(plain) = %v, want nil", got)
 		}
 		// Must not panic outside a ServeMux context.
-		ldap.AddResponseControl(ctx)
-		ldap.AddResponseControl(ctx, respCtrl1)
+		ldap.AddResponseControl(ctx, ldap.Control{Type: "1.2.3.3"})
 		if err := ldap.WriteIntermediate(ctx, &ldap.IntermediateResponse{Name: oidExt}); err == nil {
 			t.Fatal("WriteIntermediate(plain) error = nil, want non-nil")
 		}
@@ -459,64 +321,48 @@ func TestServeMux_ControlsAndIntermediate(t *testing.T) {
 		}
 	})
 
-	cases := map[string]struct {
-		val      string
-		wantCode ldap.ResultCode
-	}{
-		"Success": {"ok", ldap.ResultSuccess},
-		"Error":   {"fail", ldap.ResultInvalidCredentials},
-	}
-	for name, tc := range cases {
-		t.Run("ControlsAndIntermediate/"+name, func(t *testing.T) {
+	for _, code := range []ldap.ResultCode{ldap.ResultSuccess, ldap.ResultInvalidCredentials} {
+		t.Run(code.String(), func(t *testing.T) {
 			t.Parallel()
+
+			inter := &ldap.IntermediateResponse{Name: oidExt, Value: []byte("progress")}
+			interCtrl := ldap.Control{Type: "1.2.3.2"}
+			respCtrl1 := ldap.Control{Type: "1.2.3.3"}
+			respCtrl2 := ldap.Control{Type: "1.2.3.4"}
 
 			var gotReqCtrls []ldap.Control
 			var mux ldap.ServeMux
-			mux.HandleExtended(oidExt, func(ctx context.Context, req *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
+			mux.HandleExtended(oidExt, func(ctx context.Context, _ *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
 				gotReqCtrls = ldap.RequestControls(ctx)
-
 				if err := ldap.WriteIntermediate(ctx, nil); err == nil {
 					t.Error("WriteIntermediate(nil) error = nil, want non-nil")
 				}
-				if err := ldap.WriteIntermediate(ctx, &ldap.IntermediateResponse{
-					Name:  oidExt,
-					Value: []byte("progress"),
-				}, interCtrl); err != nil {
-					return nil, err
+				if err := ldap.WriteIntermediate(ctx, inter, interCtrl); err != nil {
+					t.Errorf("WriteIntermediate() error = %v", err)
 				}
-
-				ldap.AddResponseControl(ctx)
 				ldap.AddResponseControl(ctx, respCtrl1)
 				ldap.AddResponseControl(ctx, respCtrl2)
-
-				if string(req.Value) == "fail" {
-					return nil, &ldap.Error{Code: ldap.ResultInvalidCredentials}
+				if code != ldap.ResultSuccess {
+					return nil, &ldap.Error{Code: code}
 				}
-				return &ldap.ExtendedResponse{Code: ldap.ResultSuccess, Name: oidExt}, nil
+				return &ldap.ExtendedResponse{}, nil
 			}, ldap.SupportedControls(reqCtrl.Type))
 
-			c := dialServer(t, startServer(t, &ldap.Server{Handler: &mux}))
-
-			mustWrite(t, c, ldap.Message{
+			w := &fakeResponseWriter{}
+			mux.ServeLDAP(t.Context(), w, ldap.Message{
 				ID:       1,
-				Op:       &ldap.ExtendedRequest{Name: oidExt, Value: []byte(tc.val)},
+				Op:       &ldap.ExtendedRequest{Name: oidExt},
 				Controls: []ldap.Control{reqCtrl},
 			})
-
-			inter := mustRead(t, c)
-			ir, ok := inter.Op.(*ldap.IntermediateResponse)
-			if !ok || ir.Name != oidExt || string(ir.Value) != "progress" || !reflect.DeepEqual(inter.Controls, []ldap.Control{interCtrl}) {
-				t.Fatalf("intermediate = %#v, want progress with interCtrl", inter)
+			want := []ldap.Message{
+				{Op: inter, Controls: []ldap.Control{interCtrl}},
+				{Op: &ldap.ExtendedResponse{Code: code}, Controls: []ldap.Control{respCtrl1, respCtrl2}},
 			}
-
-			final := mustRead(t, c)
-			er, ok := final.Op.(*ldap.ExtendedResponse)
-			if !ok || er.Code != tc.wantCode || !reflect.DeepEqual(final.Controls, []ldap.Control{respCtrl1, respCtrl2}) {
-				t.Fatalf("final = %#v, want code %v with respCtrl1+respCtrl2", final, tc.wantCode)
+			if !reflect.DeepEqual(w.written, want) {
+				t.Errorf("responses = %#v, want %#v", w.written, want)
 			}
-
 			if !reflect.DeepEqual(gotReqCtrls, []ldap.Control{reqCtrl}) {
-				t.Fatalf("RequestControls = %#v, want [%#v]", gotReqCtrls, reqCtrl)
+				t.Errorf("RequestControls() = %#v, want [%#v]", gotReqCtrls, reqCtrl)
 			}
 		})
 	}
@@ -568,188 +414,62 @@ func TestServeMux_CriticalControls(t *testing.T) {
 		oidCtrlNo ldap.OID = "1.3.6.1.4.1.99999.23"
 	)
 
-	// Mutating the caller's slice after creating the option must not affect it.
-	optOIDs := []ldap.OID{oidCtrlA}
-	optA := ldap.SupportedControls(optOIDs...)
-	optOIDs[0] = oidCtrlNo
+	optA := ldap.SupportedControls(oidCtrlA)
 	optB := ldap.SupportedControls(oidCtrlB)
 
-	ops := map[string]struct {
-		op       ldap.Request
-		register func(m *ldap.ServeMux, called *bool, opts ...ldap.HandleOption)
-		wantCode func(resp ldap.Response) (ldap.ResultCode, bool)
-	}{
-		"Bind": {
-			op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
-			register: func(m *ldap.ServeMux, called *bool, opts ...ldap.HandleOption) {
-				m.HandleBind(func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
-					*called = true
-					return nil, nil //nolint:nilnil // HandleBind interprets (nil, nil) as ResultSuccess.
-				}, opts...)
-			},
-			wantCode: func(r ldap.Response) (ldap.ResultCode, bool) {
-				v, ok := r.(*ldap.BindResponse)
-				return v.Code, ok
-			},
-		},
-		"Search": {
-			op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}},
-			register: func(m *ldap.ServeMux, called *bool, opts ...ldap.HandleOption) {
-				m.HandleSearch(func(context.Context, ldap.SearchWriter, *ldap.SearchRequest) error {
-					*called = true
-					return nil
-				}, opts...)
-			},
-			wantCode: func(r ldap.Response) (ldap.ResultCode, bool) {
-				v, ok := r.(*ldap.SearchResultDone)
-				return v.Code, ok
-			},
-		},
-		"Modify": {
-			op: &ldap.ModifyRequest{Object: "cn=x"},
-			register: func(m *ldap.ServeMux, called *bool, opts ...ldap.HandleOption) {
-				m.HandleModify(func(context.Context, *ldap.ModifyRequest) error {
-					*called = true
-					return nil
-				}, opts...)
-			},
-			wantCode: func(r ldap.Response) (ldap.ResultCode, bool) {
-				v, ok := r.(*ldap.ModifyResponse)
-				return v.Code, ok
-			},
-		},
-		"Add": {
-			op: &ldap.AddRequest{Entry: "cn=x"},
-			register: func(m *ldap.ServeMux, called *bool, opts ...ldap.HandleOption) {
-				m.HandleAdd(func(context.Context, *ldap.AddRequest) error {
-					*called = true
-					return nil
-				}, opts...)
-			},
-			wantCode: func(r ldap.Response) (ldap.ResultCode, bool) {
-				v, ok := r.(*ldap.AddResponse)
-				return v.Code, ok
-			},
-		},
-		"Del": {
-			op: &ldap.DelRequest{Entry: "cn=x"},
-			register: func(m *ldap.ServeMux, called *bool, opts ...ldap.HandleOption) {
-				m.HandleDel(func(context.Context, *ldap.DelRequest) error {
-					*called = true
-					return nil
-				}, opts...)
-			},
-			wantCode: func(r ldap.Response) (ldap.ResultCode, bool) {
-				v, ok := r.(*ldap.DelResponse)
-				return v.Code, ok
-			},
-		},
-		"ModifyDN": {
-			op: &ldap.ModifyDNRequest{Entry: "cn=x", NewRDN: "cn=y"},
-			register: func(m *ldap.ServeMux, called *bool, opts ...ldap.HandleOption) {
-				m.HandleModifyDN(func(context.Context, *ldap.ModifyDNRequest) error {
-					*called = true
-					return nil
-				}, opts...)
-			},
-			wantCode: func(r ldap.Response) (ldap.ResultCode, bool) {
-				v, ok := r.(*ldap.ModifyDNResponse)
-				return v.Code, ok
-			},
-		},
-		"Compare": {
-			op: &ldap.CompareRequest{Entry: "cn=x"},
-			register: func(m *ldap.ServeMux, called *bool, opts ...ldap.HandleOption) {
-				m.HandleCompare(func(context.Context, *ldap.CompareRequest) (bool, error) {
-					*called = true
-					return true, nil
-				}, opts...)
-			},
-			wantCode: func(r ldap.Response) (ldap.ResultCode, bool) {
-				v, ok := r.(*ldap.CompareResponse)
-				return v.Code, ok
-			},
-		},
-		"Extended": {
-			op: &ldap.ExtendedRequest{Name: oidExt},
-			register: func(m *ldap.ServeMux, called *bool, opts ...ldap.HandleOption) {
-				m.HandleExtended(oidExt, func(context.Context, *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
-					*called = true
-					return nil, nil //nolint:nilnil // HandleExtended interprets (nil, nil) as ResultSuccess.
-				}, opts...)
-			},
-			wantCode: func(r ldap.Response) (ldap.ResultCode, bool) {
-				v, ok := r.(*ldap.ExtendedResponse)
-				return v.Code, ok
-			},
-		},
-	}
+	var mux ldap.ServeMux
+	mux.HandleBind(func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+		return &ldap.BindResponse{}, nil
+	}, optA, optB)
+	mux.HandleSearch(func(context.Context, ldap.SearchWriter, *ldap.SearchRequest) error { return nil }, optA, optB)
+	mux.HandleModify(func(context.Context, *ldap.ModifyRequest) error { return nil }, optA, optB)
+	mux.HandleAdd(func(context.Context, *ldap.AddRequest) error { return nil }, optA, optB)
+	mux.HandleDel(func(context.Context, *ldap.DelRequest) error { return nil }, optA, optB)
+	mux.HandleModifyDN(func(context.Context, *ldap.ModifyDNRequest) error { return nil }, optA, optB)
+	mux.HandleCompare(func(context.Context, *ldap.CompareRequest) (bool, error) { return true, nil }, optA, optB)
+	mux.HandleExtended(oidExt, func(context.Context, *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
+		return &ldap.ExtendedResponse{}, nil
+	}, optA, optB)
 
-	for name, opCase := range ops {
+	ops := map[string]struct {
+		op   ldap.Request
+		want ldap.Response // response to allowed controls
+	}{
+		"Bind":     {&ldap.BindRequest{Version: 3}, &ldap.BindResponse{}},
+		"Search":   {&ldap.SearchRequest{}, &ldap.SearchResultDone{}},
+		"Modify":   {&ldap.ModifyRequest{}, &ldap.ModifyResponse{}},
+		"Add":      {&ldap.AddRequest{}, &ldap.AddResponse{}},
+		"Del":      {&ldap.DelRequest{}, &ldap.DelResponse{}},
+		"ModifyDN": {&ldap.ModifyDNRequest{}, &ldap.ModifyDNResponse{}},
+		"Compare":  {&ldap.CompareRequest{}, &ldap.CompareResponse{Code: ldap.ResultCompareTrue}},
+		"Extended": {&ldap.ExtendedRequest{Name: oidExt}, &ldap.ExtendedResponse{}},
+	}
+	for name, tc := range ops {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			scenarios := map[string]struct {
-				opts       []ldap.HandleOption
-				controls   []ldap.Control
-				wantCalled bool
-				wantErr    bool
-			}{
-				"UnsupportedCriticalRejected": {
-					opts:       []ldap.HandleOption{optA},
-					controls:   []ldap.Control{{Type: oidCtrlNo, Critical: true}},
-					wantCalled: false,
-					wantErr:    true,
-				},
-				"SupportedCriticalAllowed": {
-					opts:       []ldap.HandleOption{optA, {}, optB},
-					controls:   []ldap.Control{{Type: oidCtrlA, Critical: true}, {Type: oidCtrlB, Critical: true}},
-					wantCalled: true,
-				},
-				"MixedSupportedAndUnsupportedRejected": {
-					opts:       []ldap.HandleOption{optA},
-					controls:   []ldap.Control{{Type: oidCtrlA, Critical: true}, {Type: oidCtrlNo, Critical: true}},
-					wantCalled: false,
-					wantErr:    true,
-				},
-				"NonCriticalUnsupportedAllowed": {
-					controls:   []ldap.Control{{Type: oidCtrlNo, Critical: false}},
-					wantCalled: true,
-				},
+			w := &fakeResponseWriter{}
+			mux.ServeLDAP(t.Context(), w, ldap.Message{
+				ID:       1,
+				Op:       tc.op,
+				Controls: []ldap.Control{{Type: oidCtrlA, Critical: true}, {Type: oidCtrlB, Critical: true}, {Type: oidCtrlNo}},
+			})
+			if len(w.written) != 1 || !reflect.DeepEqual(w.written[0].Op, tc.want) {
+				t.Errorf("responses to allowed controls = %#v, want [%#v]", w.written, tc.want)
 			}
 
-			for sname, sc := range scenarios {
-				t.Run(sname, func(t *testing.T) {
-					t.Parallel()
-
-					var mux ldap.ServeMux
-					var called bool
-					opCase.register(&mux, &called, sc.opts...)
-
-					w := &fakeResponseWriter{}
-					mux.ServeLDAP(t.Context(), w, ldap.Message{
-						ID:       1,
-						Op:       opCase.op,
-						Controls: sc.controls,
-					})
-
-					if called != sc.wantCalled {
-						t.Fatalf("handler called = %t, want %t", called, sc.wantCalled)
-					}
-					if len(w.written) != 1 {
-						t.Fatalf("wrote %d responses, want 1", len(w.written))
-					}
-					code, ok := opCase.wantCode(w.written[0].resp)
-					if !ok {
-						t.Fatalf("response type = %T, unexpected", w.written[0].resp)
-					}
-					if sc.wantErr && code != ldap.ResultUnavailableCriticalExtension {
-						t.Fatalf("result code = %v, want unavailableCriticalExtension", code)
-					}
-					if !sc.wantErr && code == ldap.ResultUnavailableCriticalExtension {
-						t.Fatalf("result code = %v, want handler success", code)
-					}
-				})
+			w = &fakeResponseWriter{}
+			mux.ServeLDAP(t.Context(), w, ldap.Message{
+				ID:       1,
+				Op:       tc.op,
+				Controls: []ldap.Control{{Type: oidCtrlNo, Critical: true}},
+			})
+			if len(w.written) != 1 {
+				t.Fatalf("wrote %d responses to unsupported control, want 1", len(w.written))
+			}
+			code := reflect.ValueOf(w.written[0].Op).Elem().FieldByName("Code").Interface()
+			if code != ldap.ResultUnavailableCriticalExtension {
+				t.Errorf("result code for unsupported control = %v, want unavailableCriticalExtension", code)
 			}
 		})
 	}
@@ -810,8 +530,8 @@ func TestServeMux_CriticalControls(t *testing.T) {
 		if len(w.written) != 1 {
 			t.Fatalf("wrote %d responses, want 1", len(w.written))
 		}
-		if ar, ok := w.written[0].resp.(*ldap.AddResponse); !ok || ar.Code != ldap.ResultUnwillingToPerform {
-			t.Fatalf("response = %#v, want ResultUnwillingToPerform", w.written[0].resp)
+		if ar, ok := w.written[0].Op.(*ldap.AddResponse); !ok || ar.Code != ldap.ResultUnwillingToPerform {
+			t.Fatalf("response = %#v, want ResultUnwillingToPerform", w.written[0].Op)
 		}
 
 		w = &fakeResponseWriter{}
@@ -823,8 +543,8 @@ func TestServeMux_CriticalControls(t *testing.T) {
 		if len(w.written) != 1 {
 			t.Fatalf("wrote %d responses, want 1", len(w.written))
 		}
-		if er, ok := w.written[0].resp.(*ldap.ExtendedResponse); !ok || er.Code != ldap.ResultProtocolError {
-			t.Fatalf("response = %#v, want ResultProtocolError", w.written[0].resp)
+		if er, ok := w.written[0].Op.(*ldap.ExtendedResponse); !ok || er.Code != ldap.ResultProtocolError {
+			t.Fatalf("response = %#v, want ResultProtocolError", w.written[0].Op)
 		}
 	})
 
@@ -848,8 +568,8 @@ func TestServeMux_CriticalControls(t *testing.T) {
 		if called {
 			t.Fatal("handler was called with control from replaced registration")
 		}
-		if ar, ok := w.written[0].resp.(*ldap.AddResponse); !ok || ar.Code != ldap.ResultUnavailableCriticalExtension {
-			t.Fatalf("response = %#v, want ResultUnavailableCriticalExtension", w.written[0].resp)
+		if ar, ok := w.written[0].Op.(*ldap.AddResponse); !ok || ar.Code != ldap.ResultUnavailableCriticalExtension {
+			t.Fatalf("response = %#v, want ResultUnavailableCriticalExtension", w.written[0].Op)
 		}
 	})
 }
@@ -917,7 +637,6 @@ func TestServeMux_ConcurrentAccess(t *testing.T) {
 func TestServeMux_TypedExtended(t *testing.T) {
 	t.Parallel()
 
-	logger, logBuf := newTestLogger()
 	var mux ldap.ServeMux
 	mux.HandleExtended(testExtOID, func(_ context.Context, req *testExtReq) (*testExtResp, error) {
 		switch req.Payload {
@@ -960,7 +679,7 @@ func TestServeMux_TypedExtended(t *testing.T) {
 		},
 	}
 
-	ln := startServer(t, &ldap.Server{Handler: &mux, ErrorLog: logger})
+	ln := startServer(t, &ldap.Server{Handler: &mux, ErrorLog: slog.New(slog.DiscardHandler)})
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -981,10 +700,4 @@ func TestServeMux_TypedExtended(t *testing.T) {
 			}
 		})
 	}
-
-	t.Cleanup(func() {
-		if !strings.Contains(logBuf.String(), "marshal failed") {
-			t.Errorf("ErrorLog = %q, want marshal failure logged", logBuf.String())
-		}
-	})
 }

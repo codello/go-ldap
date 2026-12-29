@@ -551,18 +551,15 @@ func TestSession_Upgrade(t *testing.T) {
 	t.Run("NilFuncPanics", func(t *testing.T) {
 		t.Parallel()
 
-		panicked := make(chan struct{})
 		srv := &ldap.Server{
 			DisableProtocolDefaults: true,
 			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
 				assertPanics(t, func() { _ = ldap.SessionFromContext(ctx).Upgrade(nil) })
-				close(panicked)
 				_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
 			}),
 		}
 		c := dialServer(t, startServer(t, srv))
 		roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}}})
-		<-panicked
 	})
 }
 
@@ -652,22 +649,18 @@ func TestSession_Close(t *testing.T) {
 func TestSession_ProtocolErrors(t *testing.T) {
 	t.Parallel()
 
-	tests := map[string]func(t *testing.T, raw net.Conn){
-		"MalformedBER": func(_ *testing.T, raw net.Conn) {
-			_, _ = raw.Write([]byte{0x04, 0x03, 'f', 'o', 'o'})
-		},
-		"ZeroMessageID": func(_ *testing.T, raw net.Conn) {
-			_ = ldap.NewConn(raw).WriteMessage(ldap.Message{ID: 0, Op: &ldap.DelRequest{Entry: "cn=x"}})
-		},
+	tests := map[string][]byte{
+		"MalformedBER": {0x04, 0x03, 'f', 'o', 'o'},
+		// DelRequest with message ID 0.
+		"ZeroMessageID": {0x30, 0x09, 0x02, 0x01, 0x00, 0x4a, 0x04, 'c', 'n', '=', 'x'},
 	}
-	for name, send := range tests {
+	for name, wire := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ln := startServer(t, &ldap.Server{})
-			raw := ln.Dial()
+			raw := startServer(t, &ldap.Server{}).dial(t)
 			defer raw.Close()
 
-			go send(t, raw)
+			go func() { _, _ = raw.Write(wire) }()
 			assertDisconnectNotice(t, ldap.NewConn(raw), ldap.ResultProtocolError)
 		})
 	}

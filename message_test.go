@@ -13,13 +13,11 @@ import (
 	"codello.dev/ldap/filter"
 )
 
-type messageWireCase struct {
-	msg     ldap.Message
-	wire    []byte
-	wantErr error
-}
-
-var messageWireTests = map[string]messageWireCase{
+// messageWireTests holds messages and their encodings.
+var messageWireTests = map[string]struct {
+	msg  ldap.Message
+	wire []byte
+}{
 	"AnonymousSimpleBind": {
 		msg: ldap.Message{
 			ID: 1,
@@ -152,6 +150,37 @@ var messageWireTests = map[string]messageWireCase{
 			0x01, 0x01, 0x00,
 			0x87, 0x0b, 'o', 'b', 'j', 'e', 'c', 't', 'C', 'l', 'a', 's', 's',
 			0x30, 0x03, 0x04, 0x01, '+',
+		},
+	},
+	"SearchRequestFull": {
+		msg: ldap.Message{
+			ID: 2,
+			Op: &ldap.SearchRequest{
+				BaseObject:   "dc=a",
+				Scope:        ldap.ScopeWholeSubtree,
+				DerefAliases: ldap.DerefAlways,
+				SizeLimit:    10,
+				TimeLimit:    5,
+				TypesOnly:    true,
+				Filter: &filter.And{
+					&filter.Or{&filter.Present{Attribute: "a"}, &filter.Present{Attribute: "b"}},
+					&filter.Not{Filter: &filter.ExtensibleMatch{Attribute: "cn", Value: []byte("x")}},
+				},
+				Attributes: []string{"cn"},
+			},
+		},
+		wire: []byte{
+			0x30, 0x35, 0x02, 0x01, 0x02, 0x63, 0x30,
+			0x04, 0x04, 'd', 'c', '=', 'a',
+			0x0a, 0x01, 0x02,
+			0x0a, 0x01, 0x03,
+			0x02, 0x01, 0x0a,
+			0x02, 0x01, 0x05,
+			0x01, 0x01, 0xff,
+			0xa0, 0x13,
+			0xa1, 0x06, 0x87, 0x01, 'a', 0x87, 0x01, 'b',
+			0xa2, 0x09, 0xa9, 0x07, 0x82, 0x02, 'c', 'n', 0x83, 0x01, 'x',
+			0x30, 0x04, 0x04, 0x02, 'c', 'n',
 		},
 	},
 	"SearchResultEntry": {
@@ -403,82 +432,117 @@ var messageWireTests = map[string]messageWireCase{
 func TestMessage_Wire(t *testing.T) {
 	t.Parallel()
 
-	marshalOnly := map[string]messageWireCase{
-		"SimpleAuthNilEncodesEmpty": {
-			msg: ldap.Message{
-				ID: 1,
-				Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
-			},
-			wire: []byte{0x30, 0x0c, 0x02, 0x01, 0x01, 0x60, 0x07, 0x02, 0x01, 0x03, 0x04, 0x00, 0x80, 0x00},
-		},
-		"NilOp": {
-			msg:     ldap.Message{ID: 1},
-			wantErr: &ber.EncodeError{},
-		},
-		"EmptyReferral": {
-			msg:     ldap.Message{ID: 1, Op: &ldap.BindResponse{Code: ldap.ResultReferral, Referral: []ldap.URI{}}},
-			wantErr: &ber.EncodeError{},
-		},
-		"EmptySearchResultReference": {
-			msg:     ldap.Message{ID: 1, Op: &ldap.SearchResultReference{}},
-			wantErr: &ber.EncodeError{},
-		},
+	for name, tc := range messageWireTests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := ber.Marshal(tc.msg, ldap.EncodingOptions); err != nil || !bytes.Equal(got, tc.wire) {
+				t.Errorf("Marshal() = (% x, %v), want % x", got, err, tc.wire)
+			}
+			var got ldap.Message
+			if err := ber.Unmarshal(tc.wire, &got, ldap.EncodingOptions); err != nil || !reflect.DeepEqual(got, tc.msg) {
+				t.Errorf("Unmarshal() = (%#v, %v), want %#v", got, err, tc.msg)
+			}
+		})
 	}
+}
 
-	unmarshalOnly := map[string]messageWireCase{
+func TestMessage_MarshalInvalid(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]ldap.Message{
+		"NilOp":                      {ID: 1},
+		"EmptyReferral":              {ID: 1, Op: &ldap.BindResponse{Code: ldap.ResultReferral, Referral: []ldap.URI{}}},
+		"EmptySearchResultReference": {ID: 1, Op: &ldap.SearchResultReference{}},
+	}
+	for name, msg := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := ber.Marshal(msg, ldap.EncodingOptions)
+			if _, ok := errors.AsType[*ber.EncodeError](err); !ok {
+				t.Errorf("Marshal() error = %v, want *ber.EncodeError", err)
+			}
+		})
+	}
+}
+
+func TestMessage_UnmarshalInvalid(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		wire    []byte
+		wantErr any // target for errors.As
+	}{
 		// RFC 4511 §5.1 BER restrictions enforced by EncodingOptions.
 		"IndefiniteLength": {
 			wire:    []byte{0x30, 0x80, 0x02, 0x01, 0x02, 0x42, 0x00, 0x00, 0x00},
-			wantErr: &tlv.SyntaxError{},
+			wantErr: new(*tlv.SyntaxError),
 		},
 		"ConstructedString": {
 			wire:    []byte{0x30, 0x0e, 0x02, 0x01, 0x01, 0x60, 0x09, 0x02, 0x01, 0x03, 0x24, 0x02, 0x04, 0x00, 0x80, 0x00},
-			wantErr: &ber.SyntaxError{},
+			wantErr: new(*ber.SyntaxError),
 		},
 		"BooleanTrueNot0xFF": {
 			wire:    []byte{0x30, 0x0f, 0x02, 0x01, 0x01, 0x42, 0x00, 0xa0, 0x08, 0x30, 0x06, 0x04, 0x01, '1', 0x01, 0x01, 0x01},
-			wantErr: &ber.SyntaxError{},
+			wantErr: new(*ber.SyntaxError),
 		},
 
 		// Schema value and size constraints.
 		"NegativeMessageID": {
 			wire:    []byte{0x30, 0x05, 0x02, 0x01, 0xff, 0x42, 0x00},
-			wantErr: &ber.StructuralError{},
+			wantErr: new(*ber.StructuralError),
 		},
 		"MessageIDOverflow": {
 			wire:    []byte{0x30, 0x09, 0x02, 0x05, 0x00, 0x80, 0x00, 0x00, 0x00, 0x42, 0x00},
-			wantErr: &ber.StructuralError{},
+			wantErr: new(*ber.StructuralError),
 		},
 		"BindVersionZero": {
 			wire:    []byte{0x30, 0x0c, 0x02, 0x01, 0x01, 0x60, 0x07, 0x02, 0x01, 0x00, 0x04, 0x00, 0x80, 0x00},
-			wantErr: &ber.StructuralError{},
+			wantErr: new(*ber.StructuralError),
 		},
 		"BindVersion128": {
 			wire:    []byte{0x30, 0x0d, 0x02, 0x01, 0x01, 0x60, 0x08, 0x02, 0x02, 0x00, 0x80, 0x04, 0x00, 0x80, 0x00},
-			wantErr: &ber.StructuralError{},
+			wantErr: new(*ber.StructuralError),
 		},
 		"NegativeAbandonID": {
 			wire:    []byte{0x30, 0x06, 0x02, 0x01, 0x01, 0x50, 0x01, 0xff},
-			wantErr: &ber.StructuralError{},
+			wantErr: new(*ber.StructuralError),
 		},
 		"AbandonIDOverflow": {
 			wire:    []byte{0x30, 0x0a, 0x02, 0x01, 0x01, 0x50, 0x05, 0x00, 0x80, 0x00, 0x00, 0x00},
-			wantErr: &ber.StructuralError{},
+			wantErr: new(*ber.StructuralError),
 		},
 		"EmptyReferral": {
 			wire:    []byte{0x30, 0x0e, 0x02, 0x01, 0x01, 0x61, 0x09, 0x0a, 0x01, 0x0a, 0x04, 0x00, 0x04, 0x00, 0xa3, 0x00},
-			wantErr: &ber.StructuralError{},
+			wantErr: new(*ber.StructuralError),
 		},
 		"EmptySearchResultReference": {
 			wire:    []byte{0x30, 0x05, 0x02, 0x01, 0x01, 0x73, 0x00},
-			wantErr: &ber.StructuralError{},
+			wantErr: new(*ber.StructuralError),
 		},
 		"EmptyAttributeValues": {
 			wire:    []byte{0x30, 0x13, 0x02, 0x01, 0x01, 0x68, 0x0e, 0x04, 0x04, 'c', 'n', '=', 'a', 0x30, 0x06, 0x30, 0x04, 0x04, 0x00, 0x31, 0x00},
-			wantErr: &ber.StructuralError{},
+			wantErr: new(*ber.StructuralError),
 		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var got ldap.Message
+			if err := ber.Unmarshal(tc.wire, &got, ldap.EncodingOptions); !errors.As(err, tc.wantErr) {
+				t.Errorf("Unmarshal() = (%#v, %v), want %T", got, err, tc.wantErr)
+			}
+		})
+	}
+}
 
-		// ASN.1 extensibility.
+// TestMessage_UnmarshalExtensible tests the ASN.1 extension points of RFC 4511.
+func TestMessage_UnmarshalExtensible(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		wire []byte
+		msg  ldap.Message
+	}{
 		"UnknownProtocolOp": {
 			wire: []byte{0x30, 0x10, 0x02, 0x01, 0x05, 0x5e, 0x02, 0x01, 0x02, 0xa0, 0x07, 0x30, 0x05, 0x04, 0x03, '1', '.', '2'},
 			msg: ldap.Message{
@@ -508,62 +572,15 @@ func TestMessage_Wire(t *testing.T) {
 			},
 		},
 	}
-
-	runMarshal := func(t *testing.T, tests map[string]messageWireCase) {
-		t.Helper()
-		for name, tc := range tests {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				got, err := ber.Marshal(tc.msg, ldap.EncodingOptions)
-				if tc.wantErr != nil {
-					if !errors.As(err, reflect.New(reflect.TypeOf(tc.wantErr)).Interface()) {
-						t.Errorf("Marshal() error = %v, want %T", err, tc.wantErr)
-					}
-					return
-				}
-				if err != nil {
-					t.Fatalf("Marshal() error = %v", err)
-				}
-				if !bytes.Equal(got, tc.wire) {
-					t.Errorf("Marshal() =\n  % x\nwant:\n  % x", got, tc.wire)
-				}
-			})
-		}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var got ldap.Message
+			if err := ber.Unmarshal(tc.wire, &got, ldap.EncodingOptions); err != nil || !reflect.DeepEqual(got, tc.msg) {
+				t.Errorf("Unmarshal() = (%#v, %v), want %#v", got, err, tc.msg)
+			}
+		})
 	}
-
-	runUnmarshal := func(t *testing.T, tests map[string]messageWireCase) {
-		t.Helper()
-		for name, tc := range tests {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				var got ldap.Message
-				err := ber.Unmarshal(tc.wire, &got, ldap.EncodingOptions)
-				if tc.wantErr != nil {
-					if !errors.As(err, reflect.New(reflect.TypeOf(tc.wantErr)).Interface()) {
-						t.Errorf("Unmarshal() error = %v, want %T", err, tc.wantErr)
-					}
-					return
-				}
-				if err != nil {
-					t.Fatalf("Unmarshal() error = %v", err)
-				}
-				if !reflect.DeepEqual(got, tc.msg) {
-					t.Errorf("Unmarshal() = %#v, want %#v", got, tc.msg)
-				}
-			})
-		}
-	}
-
-	t.Run("Marshal", func(t *testing.T) {
-		t.Parallel()
-		runMarshal(t, messageWireTests)
-		runMarshal(t, marshalOnly)
-	})
-	t.Run("Unmarshal", func(t *testing.T) {
-		t.Parallel()
-		runUnmarshal(t, messageWireTests)
-		runUnmarshal(t, unmarshalOnly)
-	})
 }
 
 func TestMessageEnum_String(t *testing.T) {

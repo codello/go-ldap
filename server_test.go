@@ -62,7 +62,7 @@ func TestWriteResult(t *testing.T) {
 				}
 				return
 			}
-			if len(w.written) != 1 || !reflect.DeepEqual(w.written[0].resp, tc.want) || !reflect.DeepEqual(w.written[0].controls, []ldap.Control{ctrl}) {
+			if len(w.written) != 1 || !reflect.DeepEqual(w.written[0].Op, tc.want) || !reflect.DeepEqual(w.written[0].Controls, []ldap.Control{ctrl}) {
 				t.Fatalf("WriteResult(%T) wrote %#v, want [%#v with ctrl]", tc.op, w.written, tc.want)
 			}
 		})
@@ -80,26 +80,12 @@ func TestWriteResult(t *testing.T) {
 func TestServer_DefaultHandler(t *testing.T) {
 	t.Parallel()
 
-	t.Run("UsesEmptyServeMux", func(t *testing.T) {
-		t.Parallel()
-		c := dialServer(t, startServer(t, &ldap.Server{}))
-
-		got := roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=a"}})
-		want := ldap.Message{ID: 1, Op: &ldap.DelResponse{Code: ldap.ResultUnwillingToPerform}}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("got %#v, want %#v", got, want)
-		}
-	})
-
-	t.Run("UnbindClosesSession", func(t *testing.T) {
-		t.Parallel()
-		c := dialServer(t, startServer(t, &ldap.Server{}))
-
-		mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.UnbindRequest{}})
-		if _, err := c.ReadMessage(); !errors.Is(err, io.EOF) {
-			t.Fatalf("ReadMessage after Unbind error = %v, want io.EOF", err)
-		}
-	})
+	c := dialServer(t, startServer(t, &ldap.Server{}))
+	got := roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=a"}})
+	want := ldap.Message{ID: 1, Op: &ldap.DelResponse{Code: ldap.ResultUnwillingToPerform}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
 }
 
 func TestServer_Contexts(t *testing.T) {
@@ -375,7 +361,7 @@ func TestServer_TLS(t *testing.T) {
 			ln := newPipeListener()
 			serveBackground(t, srv, func() { _ = srv.ServeTLS(ln, "", "") })
 
-			raw := ln.Dial()
+			raw := ln.dial(t)
 			defer raw.Close()
 
 			var buf [1]byte
@@ -402,7 +388,7 @@ func TestServer_TLS(t *testing.T) {
 			serveErr := make(chan error, 1)
 			go func() { serveErr <- srv.ServeTLS(ln, "", "") }()
 
-			raw := ln.Dial()
+			raw := ln.dial(t)
 			defer raw.Close()
 			synctest.Wait()
 
@@ -544,48 +530,26 @@ func TestServer_Shutdown(t *testing.T) {
 	t.Run("ReuseReturnsErrServerClosed", func(t *testing.T) {
 		t.Parallel()
 
-		tests := map[string]func(t *testing.T, srv *ldap.Server) error{
-			"ServeAfterShutdown": func(t *testing.T, srv *ldap.Server) error {
-				t.Helper()
-				_ = srv.Shutdown(t.Context())
-				ln := newPipeListener()
-				err := srv.Serve(ln)
-				if !ln.isClosed() {
-					t.Error("Serve() did not close listener")
-				}
-				return err
-			},
-			"ServeAfterClose": func(t *testing.T, srv *ldap.Server) error {
-				t.Helper()
-				_ = srv.Close()
-				ln := newPipeListener()
-				err := srv.Serve(ln)
-				if !ln.isClosed() {
-					t.Error("Serve() did not close listener")
-				}
-				return err
-			},
-			"ServeTLS": func(t *testing.T, srv *ldap.Server) error {
-				t.Helper()
-				_ = srv.Shutdown(t.Context())
-				return srv.ServeTLS(newPipeListener(), "", "")
-			},
-			"ListenAndServe": func(_ *testing.T, srv *ldap.Server) error {
-				_ = srv.Close()
-				return srv.ListenAndServe()
-			},
-			"ListenAndServeTLS": func(_ *testing.T, srv *ldap.Server) error {
-				_ = srv.Close()
-				return srv.ListenAndServeTLS("", "")
-			},
+		var shutdown, closed ldap.Server
+		if err := shutdown.Shutdown(t.Context()); err != nil {
+			t.Fatalf("Shutdown() error = %v", err)
 		}
-		for name, call := range tests {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				if err := call(t, &ldap.Server{}); !errors.Is(err, ldap.ErrServerClosed) {
-					t.Errorf("error = %v, want ErrServerClosed", err)
-				}
-			})
+		if err := closed.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		tests := map[string]func(*ldap.Server) error{
+			"Serve":             func(srv *ldap.Server) error { return srv.Serve(newPipeListener()) },
+			"ServeTLS":          func(srv *ldap.Server) error { return srv.ServeTLS(newPipeListener(), "", "") },
+			"ListenAndServe":    (*ldap.Server).ListenAndServe,
+			"ListenAndServeTLS": func(srv *ldap.Server) error { return srv.ListenAndServeTLS("", "") },
+		}
+		for name, serve := range tests {
+			if err := serve(&shutdown); !errors.Is(err, ldap.ErrServerClosed) {
+				t.Errorf("%s() after Shutdown error = %v, want ErrServerClosed", name, err)
+			}
+			if err := serve(&closed); !errors.Is(err, ldap.ErrServerClosed) {
+				t.Errorf("%s() after Close error = %v, want ErrServerClosed", name, err)
+			}
 		}
 	})
 

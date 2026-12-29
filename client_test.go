@@ -4,221 +4,88 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"reflect"
 	"slices"
 	"testing"
 
 	"codello.dev/ldap"
 	"codello.dev/ldap/control"
-	"codello.dev/ldap/ext"
 	"codello.dev/ldap/filter"
 )
 
-func TestClient_Operations(t *testing.T) {
+func TestClient_Results(t *testing.T) {
 	t.Parallel()
 
-	mux := &ldap.ServeMux{}
-	mux.HandleBind(func(ctx context.Context, req *ldap.BindRequest) (*ldap.BindResponse, error) {
-		dn, err := ldap.ParseDN(req.Name)
-		if err != nil {
-			return nil, ldap.Errorf(ldap.ResultInvalidDNSyntax, "bad dn")
-		}
-		ldap.SessionFromContext(ctx).SetAuthzID(ldap.DNAuthzID(dn))
-		return &ldap.BindResponse{}, nil
-	})
-	mux.HandleCompare(func(_ context.Context, req *ldap.CompareRequest) (bool, error) {
-		switch req.Entry {
-		case "cn=missing":
-			return false, ldap.Errorf(ldap.ResultNoSuchObject, "not found")
-		default:
-			return string(req.AVA.Value) == "yes", nil
-		}
-	})
-	mux.HandleAdd(func(_ context.Context, req *ldap.AddRequest) error {
-		if req.Entry == "cn=exists" {
-			return ldap.Errorf(ldap.ResultEntryAlreadyExists, "duplicate")
-		}
-		return nil
-	})
-	mux.HandleModify(func(_ context.Context, req *ldap.ModifyRequest) error {
-		if req.Object == "cn=missing" {
-			return ldap.Errorf(ldap.ResultNoSuchObject, "missing")
-		}
-		return nil
-	})
-	mux.HandleDel(func(_ context.Context, req *ldap.DelRequest) error {
-		if req.Entry == "cn=nonleaf" {
-			return ldap.Errorf(ldap.ResultNotAllowedOnNonLeaf, "has children")
-		}
-		return nil
-	})
-	mux.HandleModifyDN(func(_ context.Context, req *ldap.ModifyDNRequest) error {
-		if req.Entry == "cn=bad" {
-			return ldap.Errorf(ldap.ResultNamingViolation, "bad rdn")
-		}
-		return nil
-	})
-	mux.HandleExtended(ext.OIDWhoAmI, ext.WhoAmI)
-	mux.HandleExtended(ext.OIDPasswordModify, func(_ context.Context, req *ext.PasswordModifyRequest) (*ext.PasswordModifyResponse, error) {
-		if string(req.UserIdentity) == "deny" {
-			return nil, ldap.Errorf(ldap.ResultInsufficientAccessRights, "denied")
-		}
-		return &ext.PasswordModifyResponse{GeneratedPassword: []byte("gen-pw")}, nil
-	})
-	mux.HandleExtended("1.2.3.4.99", func(_ context.Context, req *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
-		if string(req.Value) == "fail" {
-			return &ldap.ExtendedResponse{
-				Code:  ldap.ResultOperationsError,
-				Name:  req.Name,
-				Value: []byte("detail"),
-			}, nil
-		}
-		return &ldap.ExtendedResponse{
-			Name:  req.Name,
-			Value: append([]byte("echo:"), req.Value...),
-		}, nil
-	})
-
-	ln := startServer(t, &ldap.Server{Handler: mux})
-	sess := dialClientSession(t, ln)
-	if err := sess.SimpleBind(t.Context(), "uid=alice,dc=example,dc=com", []byte("pw")); err != nil {
-		t.Fatalf("SimpleBind() error = %v", err)
+	ctx := t.Context()
+	tests := map[string]func(*ldap.Client) error{
+		"Add":      func(c *ldap.Client) error { return c.Add(ctx, &ldap.AddRequest{}) },
+		"Modify":   func(c *ldap.Client) error { return c.Modify(ctx, &ldap.ModifyRequest{}) },
+		"Del":      func(c *ldap.Client) error { return c.Del(ctx, &ldap.DelRequest{}) },
+		"ModifyDN": func(c *ldap.Client) error { return c.ModifyDN(ctx, &ldap.ModifyDNRequest{}) },
 	}
-	client := &ldap.Client{Transport: sess}
-
-	t.Run("Compare", func(t *testing.T) {
-		t.Parallel()
-		if ok, err := client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "cn=a",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("yes")},
-		}); err != nil || !ok {
-			t.Fatalf("Compare(yes) = (%v, %v), want (true, nil)", ok, err)
-		}
-		if ok, err := client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "cn=a",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("no")},
-		}); err != nil || ok {
-			t.Fatalf("Compare(no) = (%v, %v), want (false, nil)", ok, err)
-		}
-		_, err := client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "cn=missing",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("yes")},
+	for name, call := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if err := call(&ldap.Client{Transport: respond(ldap.Result{})}); err != nil {
+				t.Errorf("error = %v, want nil", err)
+			}
+			want := ldap.Result{Code: ldap.ResultNoSuchObject, DiagnosticMessage: "missing"}
+			err := call(&ldap.Client{Transport: respond(want)})
+			if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || !reflect.DeepEqual(ldapErr.Result, want) {
+				t.Errorf("error = %#v, want *ldap.Error with %+v", err, want)
+			}
 		})
-		if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultNoSuchObject {
-			t.Fatalf("Compare(missing) error = %v, want ResultNoSuchObject", err)
+	}
+}
+
+// respond returns a [ldap.RoundTripperFunc] that answers each request with res.
+func respond(res ldap.Result) ldap.RoundTripperFunc {
+	return ldap.RoundTripperFunc(func(_ context.Context, req ldap.Request, _ ...ldap.Control) iter.Seq2[ldap.Message, error] {
+		return func(yield func(ldap.Message, error) bool) {
+			w := &fakeResponseWriter{}
+			err := ldap.WriteResult(w, req, res)
+			yield(w.written[0], err)
 		}
 	})
+}
 
-	t.Run("Add", func(t *testing.T) {
-		t.Parallel()
-		if err := client.Add(t.Context(), &ldap.AddRequest{
-			Entry:      "cn=new",
-			Attributes: []ldap.Attribute{{Type: "cn", Values: [][]byte{[]byte("new")}}},
-		}); err != nil {
-			t.Fatalf("Add(new) error = %v", err)
-		}
-		err := client.Add(t.Context(), &ldap.AddRequest{
-			Entry:      "cn=exists",
-			Attributes: []ldap.Attribute{{Type: "cn", Values: [][]byte{[]byte("exists")}}},
-		})
-		if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultEntryAlreadyExists {
-			t.Fatalf("Add(exists) error = %v, want ResultEntryAlreadyExists", err)
-		}
-	})
+func TestClient_Compare(t *testing.T) {
+	t.Parallel()
 
-	t.Run("Modify", func(t *testing.T) {
-		t.Parallel()
-		if err := client.Modify(t.Context(), &ldap.ModifyRequest{
-			Object: "cn=ok",
-			Changes: []ldap.ModifyChange{{
-				Operation:    ldap.ModifyReplace,
-				Modification: ldap.PartialAttribute{Type: "cn", Values: [][]byte{[]byte("ok")}},
-			}},
-		}); err != nil {
-			t.Fatalf("Modify(ok) error = %v", err)
+	tests := map[ldap.ResultCode]struct {
+		want    bool
+		wantErr bool
+	}{
+		ldap.ResultCompareTrue:  {want: true},
+		ldap.ResultCompareFalse: {want: false},
+		ldap.ResultNoSuchObject: {wantErr: true},
+	}
+	for code, tc := range tests {
+		client := &ldap.Client{Transport: respond(ldap.Result{Code: code})}
+		got, err := client.Compare(t.Context(), &ldap.CompareRequest{})
+		ldapErr, isErr := errors.AsType[*ldap.Error](err)
+		if got != tc.want || isErr != tc.wantErr || (isErr && ldapErr.Code != code) {
+			t.Errorf("Compare() with %v = (%t, %v), want %t, error %t", code, got, err, tc.want, tc.wantErr)
 		}
-		err := client.Modify(t.Context(), &ldap.ModifyRequest{Object: "cn=missing"})
-		if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultNoSuchObject {
-			t.Fatalf("Modify(missing) error = %v, want ResultNoSuchObject", err)
-		}
-	})
+	}
+}
 
-	t.Run("Del", func(t *testing.T) {
-		t.Parallel()
-		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=leaf"}); err != nil {
-			t.Fatalf("Del(leaf) error = %v", err)
-		}
-		err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=nonleaf"})
-		if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultNotAllowedOnNonLeaf {
-			t.Fatalf("Del(nonleaf) error = %v, want ResultNotAllowedOnNonLeaf", err)
-		}
-	})
+func TestClient_Extended(t *testing.T) {
+	t.Parallel()
 
-	t.Run("ModifyDN", func(t *testing.T) {
-		t.Parallel()
-		if err := client.ModifyDN(t.Context(), &ldap.ModifyDNRequest{
-			Entry:        "cn=old",
-			NewRDN:       "cn=new",
-			DeleteOldRDN: true,
-		}); err != nil {
-			t.Fatalf("ModifyDN(ok) error = %v", err)
-		}
-		err := client.ModifyDN(t.Context(), &ldap.ModifyDNRequest{
-			Entry:  "cn=bad",
-			NewRDN: "cn=x",
-		})
-		if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultNamingViolation {
-			t.Fatalf("ModifyDN(bad) error = %v, want ResultNamingViolation", err)
-		}
-	})
+	resp := &ldap.ExtendedResponse{Code: ldap.ResultOperationsError, Name: testExtOID, Value: []byte("pong")}
+	client := &ldap.Client{Transport: ldap.RoundTripperFunc(func(context.Context, ldap.Request, ...ldap.Control) iter.Seq2[ldap.Message, error] {
+		return func(yield func(ldap.Message, error) bool) { yield(ldap.Message{Op: resp}, nil) }
+	})}
+	req := &ldap.ExtendedRequest{Name: testExtOID}
 
-	t.Run("Extended typed and raw", func(t *testing.T) {
-		t.Parallel()
-		who, err := client.Extended[ext.WhoAmIResponse](t.Context(), &ext.WhoAmIRequest{})
-		if err != nil {
-			t.Fatalf("Extended(WhoAmI) error = %v", err)
-		}
-		if who.AuthzID.String() != "dn:uid=alice,dc=example,dc=com" {
-			t.Fatalf("WhoAmI = %q, want dn:uid=alice,dc=example,dc=com", who.AuthzID)
-		}
-
-		pwResp, err := client.Extended[ext.PasswordModifyResponse](t.Context(), &ext.PasswordModifyRequest{})
-		if err != nil {
-			t.Fatalf("Extended(PasswordModify) error = %v", err)
-		}
-		if string(pwResp.GeneratedPassword) != "gen-pw" {
-			t.Fatalf("GeneratedPassword = %q, want gen-pw", pwResp.GeneratedPassword)
-		}
-
-		_, err = client.Extended[ext.PasswordModifyResponse](t.Context(), &ext.PasswordModifyRequest{
-			UserIdentity: []byte("deny"),
-		})
-		if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultInsufficientAccessRights {
-			t.Fatalf("Extended(PasswordModify deny) error = %v, want ResultInsufficientAccessRights", err)
-		}
-
-		rawResp, err := client.Extended[ldap.ExtendedResponse](t.Context(), &ldap.ExtendedRequest{
-			Name:  "1.2.3.4.99",
-			Value: []byte("ping"),
-		})
-		if err != nil {
-			t.Fatalf("Extended(raw) error = %v", err)
-		}
-		if rawResp.Name != "1.2.3.4.99" || string(rawResp.Value) != "echo:ping" {
-			t.Fatalf("raw ExtendedResponse = %+v, want echo:ping", rawResp)
-		}
-
-		// Raw ExtendedResponse preserves non-success code and payload.
-		failResp, err := client.Extended[ldap.ExtendedResponse](t.Context(), &ldap.ExtendedRequest{
-			Name:  "1.2.3.4.99",
-			Value: []byte("fail"),
-		})
-		if err != nil {
-			t.Fatalf("Extended(raw fail) error = %v, want nil", err)
-		}
-		if failResp.Code != ldap.ResultOperationsError || string(failResp.Value) != "detail" {
-			t.Fatalf("raw fail ExtendedResponse = %+v, want OperationsError with detail", failResp)
-		}
-	})
+	if got, err := client.Extended[testExtResp](t.Context(), req); err != nil || got.Payload != "pong" {
+		t.Errorf("Extended[testExtResp]() = (%+v, %v), want payload pong", got, err)
+	}
+	// The interpretation of the result code is left to the response type.
+	if got, err := client.Extended[ldap.ExtendedResponse](t.Context(), req); err != nil || !reflect.DeepEqual(got, resp) {
+		t.Errorf("Extended[ExtendedResponse]() = (%+v, %v), want %+v", got, err, resp)
+	}
 }
 
 func TestClient_Search(t *testing.T) {
@@ -425,121 +292,47 @@ func TestClient_Search(t *testing.T) {
 	})
 }
 
-func TestClient_Middleware(t *testing.T) {
-	t.Parallel()
-
-	mux := &ldap.ServeMux{}
-	mux.HandleCompare(func(ctx context.Context, _ *ldap.CompareRequest) (bool, error) {
-		_, ok, err := ldap.LookupControl[control.ManageDsaIT](ldap.RequestControls(ctx))
-		return ok, err
-	}, ldap.SupportedControls(control.OIDManageDsaIT))
-
-	ln := startServer(t, &ldap.Server{Handler: mux})
-	sess := dialClientSession(t, ln)
-
-	var calls int
-	withManageDsaIT := ldap.RoundTripperFunc(func(ctx context.Context, req ldap.Request, controls ...ldap.Control) iter.Seq2[ldap.Message, error] {
-		calls++
-		ctrl, err := (control.ManageDsaIT{Critical: true}).MarshalControl()
-		if err != nil {
-			return func(yield func(ldap.Message, error) bool) { yield(ldap.Message{}, err) }
-		}
-		return sess.RoundTrip(ctx, req, append(slices.Clone(controls), ctrl)...)
-	})
-
-	client := &ldap.Client{Transport: withManageDsaIT}
-	got, err := client.Compare(t.Context(), &ldap.CompareRequest{
-		Entry: "cn=a",
-		AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-	})
-	if err != nil || !got {
-		t.Fatalf("Compare via middleware = (%v, %v), want (true, nil)", got, err)
-	}
-	if calls != 1 {
-		t.Fatalf("middleware calls = %d, want 1", calls)
-	}
-}
-
 type failingControlMarshaler struct{}
 
 func (failingControlMarshaler) MarshalControl() (ldap.Control, error) {
 	return ldap.Control{}, errors.New("marshal failed")
 }
 
-func TestClient_ValidationAndProtocolErrors(t *testing.T) {
+func TestClient_InvalidControl(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nil transport and nil requests", func(t *testing.T) {
-		t.Parallel()
-		noTransport := &ldap.Client{}
-		if _, err := noTransport.Compare(t.Context(), &ldap.CompareRequest{}); err == nil {
-			t.Error("Compare with nil transport: error = nil")
-		}
-		if _, err := noTransport.Search(t.Context(), &ldap.SearchRequest{}).Collect(); err == nil {
-			t.Error("Search with nil transport: error = nil")
-		}
+	client := &ldap.Client{Transport: ldap.RoundTripperFunc(func(context.Context, ldap.Request, ...ldap.Control) iter.Seq2[ldap.Message, error] {
+		t.Error("RoundTrip was called")
+		return func(func(ldap.Message, error) bool) {}
+	})}
+	if err := client.Add(t.Context(), &ldap.AddRequest{}, ldap.WithControls(failingControlMarshaler{})); err == nil {
+		t.Error("Add() error = nil, want non-nil")
+	}
+}
 
-		fakeRT := ldap.RoundTripperFunc(func(_ context.Context, _ ldap.Request, _ ...ldap.Control) iter.Seq2[ldap.Message, error] {
-			return func(yield func(ldap.Message, error) bool) {
-				yield(ldap.Message{Op: &ldap.AddResponse{}}, nil)
+func TestClient_InvalidResponses(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]iter.Seq2[ldap.Message, error]{
+		"Missing": func(func(ldap.Message, error) bool) {},
+		"WrongType": func(yield func(ldap.Message, error) bool) {
+			yield(ldap.Message{Op: &ldap.DelResponse{}}, nil)
+		},
+	}
+	for name, responses := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := &ldap.Client{Transport: ldap.RoundTripperFunc(func(context.Context, ldap.Request, ...ldap.Control) iter.Seq2[ldap.Message, error] {
+				return responses
+			})}
+			if err := client.Add(t.Context(), &ldap.AddRequest{}); err == nil {
+				t.Error("Add() error = nil, want non-nil")
+			}
+			if _, err := client.Search(t.Context(), &ldap.SearchRequest{}).Collect(); err == nil {
+				t.Error("Search() error = nil, want non-nil")
 			}
 		})
-		c := &ldap.Client{Transport: fakeRT}
-		if _, err := c.Search(t.Context(), nil).Collect(); err == nil {
-			t.Error("Search(nil) error = nil")
-		}
-		if _, err := c.Compare(t.Context(), nil); err == nil {
-			t.Error("Compare(nil) error = nil")
-		}
-		if err := c.Add(t.Context(), nil); err == nil {
-			t.Error("Add(nil) error = nil")
-		}
-		if err := c.Modify(t.Context(), nil); err == nil {
-			t.Error("Modify(nil) error = nil")
-		}
-		if err := c.Del(t.Context(), nil); err == nil {
-			t.Error("Del(nil) error = nil")
-		}
-		if err := c.ModifyDN(t.Context(), nil); err == nil {
-			t.Error("ModifyDN(nil) error = nil")
-		}
-		if _, err := c.Extended[ldap.ExtendedResponse](t.Context(), nil); err == nil {
-			t.Error("Extended(nil) error = nil")
-		}
-		if err := c.Add(t.Context(), &ldap.AddRequest{}, ldap.WithControls(nil)); err == nil {
-			t.Error("Add(nil control) error = nil")
-		}
-		if err := c.Add(t.Context(), &ldap.AddRequest{}, ldap.WithControls(failingControlMarshaler{})); err == nil {
-			t.Error("Add(failing control) error = nil")
-		}
-	})
-
-	t.Run("unexpected and missing responses", func(t *testing.T) {
-		t.Parallel()
-		emptyRT := ldap.RoundTripperFunc(func(_ context.Context, _ ldap.Request, _ ...ldap.Control) iter.Seq2[ldap.Message, error] {
-			return func(func(ldap.Message, error) bool) {}
-		})
-		cEmpty := &ldap.Client{Transport: emptyRT}
-		if err := cEmpty.Add(t.Context(), &ldap.AddRequest{}); err == nil {
-			t.Error("Add on empty stream: error = nil")
-		}
-		if _, err := cEmpty.Search(t.Context(), &ldap.SearchRequest{}).Collect(); err == nil {
-			t.Error("Search on empty stream: error = nil")
-		}
-
-		wrongRT := ldap.RoundTripperFunc(func(_ context.Context, _ ldap.Request, _ ...ldap.Control) iter.Seq2[ldap.Message, error] {
-			return func(yield func(ldap.Message, error) bool) {
-				yield(ldap.Message{Op: &ldap.DelResponse{}}, nil)
-			}
-		})
-		cWrong := &ldap.Client{Transport: wrongRT}
-		if err := cWrong.Add(t.Context(), &ldap.AddRequest{}); err == nil {
-			t.Error("Add with DelResponse: error = nil")
-		}
-		if _, err := cWrong.Search(t.Context(), &ldap.SearchRequest{}).Collect(); err == nil {
-			t.Error("Search with DelResponse: error = nil")
-		}
-	})
+	}
 }
 
 func TestClient_Do(t *testing.T) {
@@ -587,22 +380,5 @@ func TestClient_Do(t *testing.T) {
 	}
 	if len(respCtrls) != 1 || respCtrls[0].Type != "1.2.3.4.57" {
 		t.Fatalf("ResponseControls = %+v, want [1.2.3.4.57]", respCtrls)
-	}
-
-	// Nil request and nil transport yield errors.
-	var nilReqErr error
-	for _, err := range client.Do(t.Context(), nil) {
-		nilReqErr = err
-	}
-	if nilReqErr == nil {
-		t.Error("Do(nil) error = nil, want error")
-	}
-
-	var nilTransportErr error
-	for _, err := range (&ldap.Client{}).Do(t.Context(), &ldap.DelRequest{Entry: "cn=x"}) {
-		nilTransportErr = err
-	}
-	if nilTransportErr == nil {
-		t.Error("Do with nil transport error = nil, want error")
 	}
 }

@@ -122,9 +122,9 @@ func TestRootDSE_Attributes(t *testing.T) {
 			if len(w.written) != 2 {
 				t.Fatalf("wrote %d responses, want 2 (entry + done)", len(w.written))
 			}
-			entry, ok := w.written[0].resp.(*ldap.SearchResultEntry)
+			entry, ok := w.written[0].Op.(*ldap.SearchResultEntry)
 			if !ok {
-				t.Fatalf("first response = %T, want *SearchResultEntry", w.written[0].resp)
+				t.Fatalf("first response = %T, want *SearchResultEntry", w.written[0].Op)
 			}
 			if entry.ObjectName != "" {
 				t.Errorf("ObjectName = %q, want empty", entry.ObjectName)
@@ -399,8 +399,8 @@ func TestRootDSEHandler(t *testing.T) {
 		if len(w.written) != 1 {
 			t.Fatalf("wrote %d responses, want 1", len(w.written))
 		}
-		if sr, ok := w.written[0].resp.(*ldap.SearchResultDone); !ok || sr.Code != ldap.ResultUnavailableCriticalExtension {
-			t.Fatalf("response = %#v, want ResultUnavailableCriticalExtension", w.written[0].resp)
+		if sr, ok := w.written[0].Op.(*ldap.SearchResultDone); !ok || sr.Code != ldap.ResultUnavailableCriticalExtension {
+			t.Fatalf("response = %#v, want ResultUnavailableCriticalExtension", w.written[0].Op)
 		}
 	})
 

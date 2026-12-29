@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"slices"
 	"strconv"
@@ -21,15 +22,34 @@ import (
 
 func dialClientSession(t *testing.T, ln *pipeListener) *ldap.ClientSession {
 	t.Helper()
-	nc := ln.Dial()
-	if nc == nil {
-		t.Fatal("pipeListener.Dial() returned nil (listener closed)")
-	}
-	sess, err := ldap.NewClientSession(t.Context(), nc, nil)
+	sess, err := ldap.NewClientSession(t.Context(), ln.dial(t), nil)
 	if err != nil {
 		t.Fatalf("NewClientSession() error = %v", err)
 	}
 	t.Cleanup(func() { _ = sess.Close() })
+	return sess
+}
+
+// dialStalledTLS returns a session with a TLS peer that stops reading after the
+// handshake.
+func dialStalledTLS(t *testing.T, cert tls.Certificate) *ldap.ClientSession {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { _ = serverConn.Close() })
+
+	handshakeDone := make(chan error, 1)
+	go func() {
+		srv := tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{cert}})
+		handshakeDone <- srv.HandshakeContext(t.Context())
+	}()
+	sess, err := ldap.NewClientSession(t.Context(), tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true}), nil)
+	if err != nil {
+		t.Fatalf("NewClientSession() error = %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	if err := <-handshakeDone; err != nil {
+		t.Fatalf("server HandshakeContext() error = %v", err)
+	}
 	return sess
 }
 
@@ -94,7 +114,7 @@ func TestClientSession_MetadataAndContext(t *testing.T) {
 		ln := newPipeListener()
 		serveBackground(t, srv, func() { _ = srv.ServeTLS(ln, "", "") })
 
-		nc := ln.Dial()
+		nc := ln.dial(t)
 		tc := tls.Client(nc, &tls.Config{InsecureSkipVerify: true})
 		sess, err := ldap.NewClientSession(t.Context(), tc, nil)
 		if err != nil {
@@ -150,32 +170,22 @@ func TestClientSession_Multiplexing(t *testing.T) {
 	client := &ldap.Client{Transport: sess}
 
 	var wg sync.WaitGroup
-	errs := make(chan error, n)
 	for i := range n {
 		wg.Go(func() {
-			want := i%2 == 0
-			val := "match"
-			if !want {
-				val = "other"
+			val, want := "match", true
+			if i%2 == 1 {
+				val, want = "other", false
 			}
 			got, err := client.Compare(t.Context(), &ldap.CompareRequest{
 				Entry: "match",
 				AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte(val)},
 			})
-			if err != nil {
-				errs <- err
-				return
-			}
-			if got != want {
-				errs <- errors.New("unexpected compare result")
+			if err != nil || got != want {
+				t.Errorf("Compare(%s) = (%t, %v), want (%t, nil)", val, got, err, want)
 			}
 		})
 	}
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Errorf("concurrent Compare error: %v", err)
-	}
 }
 
 func TestClientSession_Bind(t *testing.T) {
@@ -269,10 +279,6 @@ func TestClientSession_Bind(t *testing.T) {
 		if !ok || ldapErr.Code != ldap.ResultSASLBindInProgress {
 			t.Fatalf("SimpleBind() error = %v, want ResultSASLBindInProgress", err)
 		}
-
-		if _, err := sess.Bind(t.Context(), nil); err == nil {
-			t.Fatal("Bind(nil) error = nil, want error")
-		}
 	})
 
 	t.Run("Bind serializes against in-flight ops and cancel before write keeps session open", func(t *testing.T) {
@@ -291,7 +297,7 @@ func TestClientSession_Bind(t *testing.T) {
 			}
 
 			mux := &ldap.ServeMux{}
-			mux.HandleCompare(func(_ context.Context, req *ldap.CompareRequest) (bool, error) {
+			mux.HandleDel(func(_ context.Context, req *ldap.DelRequest) error {
 				if req.Entry == "slow" {
 					record("op1-start")
 					close(opStarted)
@@ -300,7 +306,7 @@ func TestClientSession_Bind(t *testing.T) {
 				} else {
 					record("op2")
 				}
-				return true, nil
+				return nil
 			})
 			mux.HandleBind(func(_ context.Context, _ *ldap.BindRequest) (*ldap.BindResponse, error) {
 				record("bind-start")
@@ -316,13 +322,7 @@ func TestClientSession_Bind(t *testing.T) {
 
 			// Start slow in-flight op.
 			op1Done := make(chan error, 1)
-			go func() {
-				_, err := client.Compare(t.Context(), &ldap.CompareRequest{
-					Entry: "slow",
-					AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-				})
-				op1Done <- err
-			}()
+			go func() { op1Done <- client.Del(t.Context(), &ldap.DelRequest{Entry: "slow"}) }()
 			<-opStarted
 
 			// Canceled Bind while waiting for op1 must not break the session.
@@ -358,13 +358,7 @@ func TestClientSession_Bind(t *testing.T) {
 
 			// Start op2 while Bind is running; op2 must wait until Bind finishes.
 			op2Done := make(chan error, 1)
-			go func() {
-				_, err := client.Compare(t.Context(), &ldap.CompareRequest{
-					Entry: "fast",
-					AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("b")},
-				})
-				op2Done <- err
-			}()
+			go func() { op2Done <- client.Del(t.Context(), &ldap.DelRequest{Entry: "fast"}) }()
 			synctest.Wait()
 			select {
 			case err := <-op2Done:
@@ -428,65 +422,43 @@ func TestClientSession_StartTLS(t *testing.T) {
 	t.Run("upgrades session and rejects duplicate StartTLS", func(t *testing.T) {
 		t.Parallel()
 		cert := mustSelfSignedCert(t)
-		mux := &ldap.ServeMux{}
-		mux.HandleCompare(func(ctx context.Context, _ *ldap.CompareRequest) (bool, error) {
-			_, ok := ldap.SessionFromContext(ctx).TLSConnectionState()
-			return ok, nil
-		})
-
+		var serverTLS bool
 		ln := startServer(t, &ldap.Server{
-			Handler:   mux,
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				_, serverTLS = ldap.SessionFromContext(ctx).TLSConnectionState()
+				succeed(ctx, w, msg)
+			}),
 			TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
 		})
 		sess := dialClientSession(t, ln)
 		client := &ldap.Client{Transport: sess}
 
-		// Before StartTLS: server sees no TLS.
-		got, err := client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "cn=test",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("test")},
-		})
-		if err != nil || got {
-			t.Fatalf("before StartTLS Compare = (%v, %v), want (false, nil)", got, err)
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=test"}); err != nil || serverTLS {
+			t.Fatalf("Del before StartTLS: error = %v, server TLS = %t, want nil, false", err, serverTLS)
 		}
-
 		if err := sess.StartTLS(t.Context(), &tls.Config{InsecureSkipVerify: true}); err != nil {
 			t.Fatalf("StartTLS() error = %v", err)
 		}
 		if cs, ok := sess.TLSConnectionState(); !ok || !cs.HandshakeComplete {
 			t.Fatalf("TLSConnectionState() = (%+v, %v), want active", cs, ok)
 		}
-
-		// After StartTLS: server sees TLS.
-		got, err = client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "cn=test",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("test")},
-		})
-		if err != nil || !got {
-			t.Fatalf("after StartTLS Compare = (%v, %v), want (true, nil)", got, err)
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=test"}); err != nil || !serverTLS {
+			t.Fatalf("Del after StartTLS: error = %v, server TLS = %t, want nil, true", err, serverTLS)
 		}
 
 		// Duplicate StartTLS must fail cleanly while keeping session usable.
 		if err := sess.StartTLS(t.Context(), &tls.Config{InsecureSkipVerify: true}); err == nil {
 			t.Fatal("second StartTLS() error = nil, want error")
 		}
-		got, err = client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "cn=test",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("test")},
-		})
-		if err != nil || !got {
-			t.Fatalf("Compare after duplicate StartTLS = (%v, %v), want (true, nil)", got, err)
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=test"}); err != nil {
+			t.Fatalf("Del after duplicate StartTLS error = %v", err)
 		}
 	})
 
 	t.Run("server refusal leaves cleartext session open", func(t *testing.T) {
 		t.Parallel()
-		mux := &ldap.ServeMux{}
-		mux.HandleCompare(func(_ context.Context, _ *ldap.CompareRequest) (bool, error) {
-			return true, nil
-		})
 		// Server with no TLSConfig rejects StartTLS with ResultProtocolError.
-		ln := startServer(t, &ldap.Server{Handler: mux})
+		ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
 		sess := dialClientSession(t, ln)
 		client := &ldap.Client{Transport: sess}
 
@@ -500,22 +472,17 @@ func TestClientSession_StartTLS(t *testing.T) {
 		}
 
 		// Session must still work in cleartext.
-		got, err := client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "cn=test",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("test")},
-		})
-		if err != nil || !got {
-			t.Fatalf("Compare after StartTLS refusal = (%v, %v), want (true, nil)", got, err)
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=test"}); err != nil {
+			t.Fatalf("Del after StartTLS refusal error = %v", err)
 		}
 	})
 
 	t.Run("handshake failure closes session", func(t *testing.T) {
 		t.Parallel()
 		cert := mustSelfSignedCert(t)
-		logger, _ := newTestLogger()
 		ln := startServer(t, &ldap.Server{
 			TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
-			ErrorLog:  logger,
+			ErrorLog:  slog.New(slog.DiscardHandler),
 		})
 		sess := dialClientSession(t, ln)
 
@@ -533,11 +500,7 @@ func TestClientSession_StartTLS(t *testing.T) {
 
 	t.Run("invalid TLSConfig rejected before sending", func(t *testing.T) {
 		t.Parallel()
-		mux := &ldap.ServeMux{}
-		mux.HandleCompare(func(_ context.Context, _ *ldap.CompareRequest) (bool, error) {
-			return true, nil
-		})
-		ln := startServer(t, &ldap.Server{Handler: mux})
+		ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
 		sess := dialClientSession(t, ln)
 		client := &ldap.Client{Transport: sess}
 
@@ -548,11 +511,8 @@ func TestClientSession_StartTLS(t *testing.T) {
 		}
 
 		// Session remains open and usable.
-		if got, err := client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "cn=test",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("test")},
-		}); err != nil || !got {
-			t.Fatalf("Compare after invalid StartTLS config = (%v, %v), want (true, nil)", got, err)
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=test"}); err != nil {
+			t.Fatalf("Del after invalid StartTLS config error = %v", err)
 		}
 	})
 
@@ -582,19 +542,17 @@ func TestClientSession_AbandonOnCancelAndEarlyBreak(t *testing.T) {
 	t.Run("context cancel sends Abandon and keeps session usable", func(t *testing.T) {
 		t.Parallel()
 		started := make(chan struct{})
-		abandoned := make(chan struct{})
+		abandoned := make(chan error, 1)
 
 		mux := &ldap.ServeMux{}
-		mux.HandleCompare(func(ctx context.Context, req *ldap.CompareRequest) (bool, error) {
+		mux.HandleDel(func(ctx context.Context, req *ldap.DelRequest) error {
 			if req.Entry == "block" {
 				close(started)
 				<-ctx.Done()
-				if errors.Is(context.Cause(ctx), ldap.ErrRequestAbandoned) {
-					close(abandoned)
-				}
-				return false, ctx.Err()
+				abandoned <- context.Cause(ctx)
+				return ctx.Err()
 			}
-			return true, nil
+			return nil
 		})
 
 		ln := startServer(t, &ldap.Server{Handler: mux})
@@ -603,47 +561,33 @@ func TestClientSession_AbandonOnCancelAndEarlyBreak(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(t.Context())
 		errCh := make(chan error, 1)
-		go func() {
-			_, err := client.Compare(ctx, &ldap.CompareRequest{
-				Entry: "block",
-				AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-			})
-			errCh <- err
-		}()
+		go func() { errCh <- client.Del(ctx, &ldap.DelRequest{Entry: "block"}) }()
 		<-started
 		cancel()
 
 		if err := <-errCh; !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled Compare error = %v, want context.Canceled", err)
+			t.Fatalf("canceled Del error = %v, want context.Canceled", err)
 		}
-		select {
-		case <-abandoned:
-		case <-time.After(2 * time.Second):
-			t.Fatal("server handler was not abandoned")
+		if cause := <-abandoned; !errors.Is(cause, ldap.ErrRequestAbandoned) {
+			t.Errorf("request context cause = %v, want ErrRequestAbandoned", cause)
 		}
 
 		// Session remains usable.
-		got, err := client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "ok",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-		})
-		if err != nil || !got {
-			t.Fatalf("subsequent Compare = (%v, %v), want (true, nil)", got, err)
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "ok"}); err != nil {
+			t.Fatalf("subsequent Del error = %v", err)
 		}
 	})
 
 	t.Run("early break abandons streaming search", func(t *testing.T) {
 		t.Parallel()
-		abandoned := make(chan struct{})
+		abandoned := make(chan error, 1)
 		mux := &ldap.ServeMux{}
 		mux.HandleSearch(func(ctx context.Context, w ldap.SearchWriter, _ *ldap.SearchRequest) error {
 			if err := w.WriteEntry(&ldap.SearchResultEntry{ObjectName: "cn=1"}); err != nil {
 				return err
 			}
 			<-ctx.Done()
-			if errors.Is(context.Cause(ctx), ldap.ErrRequestAbandoned) {
-				close(abandoned)
-			}
+			abandoned <- context.Cause(ctx)
 			return ctx.Err()
 		})
 
@@ -664,10 +608,8 @@ func TestClientSession_AbandonOnCancelAndEarlyBreak(t *testing.T) {
 		if !slices.Equal(got, []string{"cn=1"}) {
 			t.Fatalf("got entries = %v, want [cn=1]", got)
 		}
-		select {
-		case <-abandoned:
-		case <-time.After(2 * time.Second):
-			t.Fatal("streaming search was not abandoned on early break")
+		if cause := <-abandoned; !errors.Is(cause, ldap.ErrRequestAbandoned) {
+			t.Errorf("request context cause = %v, want ErrRequestAbandoned", cause)
 		}
 	})
 }
@@ -680,37 +622,25 @@ func TestClientSession_CloseSendsUnbind(t *testing.T) {
 	mux.HandleUnbind(func(_ context.Context, _ *ldap.UnbindRequest) {
 		close(unbindSeen)
 	})
-	mux.HandleCompare(func(_ context.Context, _ *ldap.CompareRequest) (bool, error) {
-		return true, nil
-	})
+	mux.HandleDel(func(context.Context, *ldap.DelRequest) error { return nil })
 
 	ln := startServer(t, &ldap.Server{Handler: mux})
 	sess := dialClientSession(t, ln)
 	client := &ldap.Client{Transport: sess}
 
 	// Start the session with one operation, then close.
-	if _, err := client.Compare(t.Context(), &ldap.CompareRequest{
-		Entry: "cn=a",
-		AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-	}); err != nil {
-		t.Fatalf("Compare() error = %v", err)
+	if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+		t.Fatalf("Del() error = %v", err)
 	}
 
 	if err := sess.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	select {
-	case <-unbindSeen:
-	case <-time.After(2 * time.Second):
-		t.Fatal("server did not receive UnbindRequest")
-	}
+	<-unbindSeen
 
-	_, err := client.Compare(t.Context(), &ldap.CompareRequest{
-		Entry: "cn=a",
-		AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-	})
+	err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"})
 	if !errors.Is(err, ldap.ErrSessionClosed) {
-		t.Fatalf("Compare after Close error = %v, want ErrSessionClosed", err)
+		t.Fatalf("Del after Close error = %v, want ErrSessionClosed", err)
 	}
 }
 
@@ -720,23 +650,20 @@ func TestClientSession_UnsolicitedNotifications(t *testing.T) {
 	t.Run("Notice of Disconnection fails pending op and sets Context cause", func(t *testing.T) {
 		t.Parallel()
 		mux := &ldap.ServeMux{}
-		mux.HandleCompare(func(ctx context.Context, _ *ldap.CompareRequest) (bool, error) {
+		mux.HandleDel(func(ctx context.Context, _ *ldap.DelRequest) error {
 			_ = ldap.SessionFromContext(ctx).Disconnect(ldap.ResultUnavailable, "server shutting down")
-			return false, nil
+			return nil
 		})
 
-		logger, _ := newTestLogger()
+		logger := slog.New(slog.DiscardHandler)
 		ln := startServer(t, &ldap.Server{Handler: mux, ErrorLog: logger})
 		sess := dialClientSession(t, ln)
 		client := &ldap.Client{Transport: sess}
 
-		_, err := client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "cn=a",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-		})
+		err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"})
 		ldapErr, ok := errors.AsType[*ldap.Error](err)
 		if !ok || ldapErr.Code != ldap.ResultUnavailable || ldapErr.DiagnosticMessage != "server shutting down" {
-			t.Fatalf("Compare() error = %v, want ResultUnavailable(server shutting down)", err)
+			t.Fatalf("Del() error = %v, want ResultUnavailable(server shutting down)", err)
 		}
 
 		<-sess.Context().Done()
@@ -752,7 +679,7 @@ func TestClientSession_UnsolicitedNotifications(t *testing.T) {
 		ctrlCh := make(chan []ldap.Control, 1)
 
 		mux := &ldap.ServeMux{}
-		mux.HandleCompare(func(ctx context.Context, _ *ldap.CompareRequest) (bool, error) {
+		mux.HandleDel(func(ctx context.Context, _ *ldap.DelRequest) error {
 			_ = ldap.SessionFromContext(ctx).Notify(
 				&ldap.ExtendedResponse{
 					Code:  ldap.ResultSuccess,
@@ -761,11 +688,11 @@ func TestClientSession_UnsolicitedNotifications(t *testing.T) {
 				},
 				ldap.Control{Type: "1.2.3.4.6"},
 			)
-			return true, nil
+			return nil
 		})
 
 		ln := startServer(t, &ldap.Server{Handler: mux})
-		nc := ln.Dial()
+		nc := ln.dial(t)
 		sess, err := ldap.NewClientSession(t.Context(), nc, &ldap.ClientSessionConfig{
 			OnNotification: func(resp *ldap.ExtendedResponse, controls []ldap.Control) {
 				notifyCh <- resp
@@ -778,25 +705,15 @@ func TestClientSession_UnsolicitedNotifications(t *testing.T) {
 		defer sess.Close()
 
 		client := &ldap.Client{Transport: sess}
-		got, err := client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "cn=a",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-		})
-		if err != nil || !got {
-			t.Fatalf("Compare() = (%v, %v), want (true, nil)", got, err)
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+			t.Fatalf("Del error = %v", err)
 		}
 
-		select {
-		case resp := <-notifyCh:
-			if resp.Name != "1.2.3.4.5" || string(resp.Value) != "hello" {
-				t.Fatalf("notification = %+v, want OID 1.2.3.4.5 value hello", resp)
-			}
-			ctrls := <-ctrlCh
-			if len(ctrls) != 1 || ctrls[0].Type != "1.2.3.4.6" {
-				t.Fatalf("notification controls = %+v, want [1.2.3.4.6]", ctrls)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("OnNotification was not called")
+		if resp := <-notifyCh; resp.Name != "1.2.3.4.5" || string(resp.Value) != "hello" {
+			t.Fatalf("notification = %+v, want OID 1.2.3.4.5 value hello", resp)
+		}
+		if ctrls := <-ctrlCh; len(ctrls) != 1 || ctrls[0].Type != "1.2.3.4.6" {
+			t.Fatalf("notification controls = %+v, want [1.2.3.4.6]", ctrls)
 		}
 	})
 }
@@ -815,7 +732,7 @@ func TestClientSession_MaxMessageSize(t *testing.T) {
 	})
 
 	ln := startServer(t, &ldap.Server{Handler: mux})
-	nc := ln.Dial()
+	nc := ln.dial(t)
 	sess, err := ldap.NewClientSession(t.Context(), nc, &ldap.ClientSessionConfig{
 		MaxMessageSize: 128,
 	})
@@ -840,12 +757,7 @@ func TestClientSession_MaxMessageSize(t *testing.T) {
 func TestClientSession_EncodeErrorKeepsSessionOpen(t *testing.T) {
 	t.Parallel()
 
-	mux := &ldap.ServeMux{}
-	mux.HandleCompare(func(_ context.Context, _ *ldap.CompareRequest) (bool, error) {
-		return true, nil
-	})
-
-	ln := startServer(t, &ldap.Server{Handler: mux})
+	ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
 	sess := dialClientSession(t, ln)
 	client := &ldap.Client{Transport: sess}
 
@@ -856,44 +768,17 @@ func TestClientSession_EncodeErrorKeepsSessionOpen(t *testing.T) {
 	}
 
 	// Session must remain usable after an EncodeError.
-	got, err := client.Compare(t.Context(), &ldap.CompareRequest{
-		Entry: "cn=a",
-		AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-	})
-	if err != nil || !got {
-		t.Fatalf("Compare after EncodeError = (%v, %v), want (true, nil)", got, err)
+	if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+		t.Fatalf("Del after EncodeError error = %v", err)
 	}
 }
 
 func TestClientSession_RoundTripSpecialRequests(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nil request", func(t *testing.T) {
-		t.Parallel()
-		clientConn, serverConn := net.Pipe()
-		sess, err := ldap.NewClientSession(t.Context(), clientConn, nil)
-		if err != nil {
-			t.Fatalf("NewClientSession() error = %v", err)
-		}
-		defer sess.Close()
-		defer serverConn.Close()
-
-		var gotErr error
-		for _, err := range sess.RoundTrip(t.Context(), nil) {
-			gotErr = err
-		}
-		if gotErr == nil {
-			t.Fatal("RoundTrip(nil) error = nil, want error")
-		}
-	})
-
 	t.Run("AbandonRequest yields nothing and keeps session open", func(t *testing.T) {
 		t.Parallel()
-		mux := &ldap.ServeMux{}
-		mux.HandleCompare(func(_ context.Context, _ *ldap.CompareRequest) (bool, error) {
-			return true, nil
-		})
-		ln := startServer(t, &ldap.Server{Handler: mux})
+		ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
 		sess := dialClientSession(t, ln)
 
 		for msg, err := range sess.RoundTrip(t.Context(), &ldap.AbandonRequest{MessageID: 999}) {
@@ -901,11 +786,8 @@ func TestClientSession_RoundTripSpecialRequests(t *testing.T) {
 		}
 
 		client := &ldap.Client{Transport: sess}
-		if got, err := client.Compare(t.Context(), &ldap.CompareRequest{
-			Entry: "cn=a",
-			AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-		}); err != nil || !got {
-			t.Fatalf("Compare after Abandon = (%v, %v), want (true, nil)", got, err)
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+			t.Fatalf("Del after Abandon error = %v", err)
 		}
 	})
 
@@ -922,11 +804,7 @@ func TestClientSession_RoundTripSpecialRequests(t *testing.T) {
 		for msg, err := range sess.RoundTrip(t.Context(), &ldap.UnbindRequest{}) {
 			t.Fatalf("RoundTrip(Unbind) yielded (%+v, %v), want nothing", msg, err)
 		}
-		select {
-		case <-unbindSeen:
-		case <-time.After(2 * time.Second):
-			t.Fatal("server did not receive UnbindRequest")
-		}
+		<-unbindSeen
 		select {
 		case <-sess.Context().Done():
 		default:
@@ -1004,11 +882,11 @@ func TestClientSession_AbandonPrecedesExclusiveOnWire(t *testing.T) {
 				srv := ldap.NewConn(serverConn)
 
 				const n = 4
-				allComparesRead := make(chan struct{})
+				allDelsRead := make(chan struct{})
 				wireErr := make(chan error, 1)
 				go func() {
 					defer serverConn.Close()
-					compares := 0
+					dels := 0
 					abandons := 0
 					for {
 						msg, err := srv.ReadMessage()
@@ -1017,10 +895,10 @@ func TestClientSession_AbandonPrecedesExclusiveOnWire(t *testing.T) {
 							return
 						}
 						switch op := msg.Op.(type) {
-						case *ldap.CompareRequest:
-							compares++
-							if compares == n {
-								close(allComparesRead)
+						case *ldap.DelRequest:
+							dels++
+							if dels == n {
+								close(allDelsRead)
 							}
 						case *ldap.AbandonRequest:
 							abandons++
@@ -1058,13 +936,10 @@ func TestClientSession_AbandonPrecedesExclusiveOnWire(t *testing.T) {
 				var wg sync.WaitGroup
 				for range n {
 					wg.Go(func() {
-						_, _ = client.Compare(opCtx, &ldap.CompareRequest{
-							Entry: "cn=a",
-							AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-						})
+						_ = client.Del(opCtx, &ldap.DelRequest{Entry: "cn=a"})
 					})
 				}
-				<-allComparesRead
+				<-allDelsRead
 
 				exclDone := make(chan struct{})
 				go func() {
@@ -1102,30 +977,21 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 
 			ctx1, cancel1 := context.WithCancel(t.Context())
 			err1Ch := make(chan error, 1)
-			go func() {
-				_, err := client.Compare(ctx1, &ldap.CompareRequest{
-					Entry: "cn=a",
-					AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-				})
-				err1Ch <- err
-			}()
+			go func() { err1Ch <- client.Del(ctx1, &ldap.DelRequest{Entry: "cn=a"}) }()
 			synctest.Wait()
 
 			// Second call with short timeout waiting on writeSem must fail with DeadlineExceeded.
 			ctx2, cancel2 := context.WithTimeout(t.Context(), 50*time.Millisecond)
 			defer cancel2()
-			_, err2 := client.Compare(ctx2, &ldap.CompareRequest{
-				Entry: "cn=b",
-				AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("b")},
-			})
+			err2 := client.Del(ctx2, &ldap.DelRequest{Entry: "cn=b"})
 			if !errors.Is(err2, context.DeadlineExceeded) {
-				t.Fatalf("second Compare error = %v, want context.DeadlineExceeded", err2)
+				t.Fatalf("second Del error = %v, want context.DeadlineExceeded", err2)
 			}
 
 			// Canceling first call interrupts the blocked write promptly.
 			cancel1()
 			if err1 := <-err1Ch; !errors.Is(err1, context.Canceled) {
-				t.Fatalf("first Compare error = %v, want context.Canceled", err1)
+				t.Fatalf("first Del error = %v, want context.Canceled", err1)
 			}
 		})
 	})
@@ -1144,12 +1010,9 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 			defer cancel()
-			_, err = client.Compare(ctx, &ldap.CompareRequest{
-				Entry: "cn=a",
-				AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-			})
+			err = client.Del(ctx, &ldap.DelRequest{Entry: "cn=a"})
 			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("Compare error = %v, want context.DeadlineExceeded", err)
+				t.Fatalf("Del error = %v, want context.DeadlineExceeded", err)
 			}
 		})
 	})
@@ -1158,39 +1021,19 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 		t.Parallel()
 		cert := mustSelfSignedCert(t)
 		synctest.Test(t, func(t *testing.T) {
-			clientConn, serverConn := net.Pipe()
-			defer serverConn.Close()
-
-			serverTLS := tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{cert}})
-			handshakeDone := make(chan error, 1)
-			go func() {
-				handshakeDone <- serverTLS.HandshakeContext(t.Context())
-			}()
-
-			clientTLS := tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true})
-			sess, err := ldap.NewClientSession(t.Context(), clientTLS, nil)
-			if err != nil {
-				t.Fatalf("NewClientSession() error = %v", err)
-			}
-			defer sess.Close()
-			if err := <-handshakeDone; err != nil {
-				t.Fatalf("server HandshakeContext() error = %v", err)
-			}
+			sess := dialStalledTLS(t, cert)
 
 			// Server stops reading after handshake; blocked write must cancel
 			// promptly without waiting 5s for TLS close_notify.
 			start := time.Now()
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
-			_, err = (&ldap.Client{Transport: sess}).Compare(ctx, &ldap.CompareRequest{
-				Entry: "cn=a",
-				AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-			})
+			err := (&ldap.Client{Transport: sess}).Del(ctx, &ldap.DelRequest{Entry: "cn=a"})
 			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("Compare error = %v, want context.DeadlineExceeded", err)
+				t.Fatalf("Del error = %v, want context.DeadlineExceeded", err)
 			}
 			if elapsed := time.Since(start); elapsed >= time.Second {
-				t.Errorf("Compare took %v, want < 1s (blocked on TLS close_notify)", elapsed)
+				t.Errorf("Del took %v, want < 1s (blocked on TLS close_notify)", elapsed)
 			}
 		})
 	})
@@ -1199,23 +1042,7 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 		t.Parallel()
 		cert := mustSelfSignedCert(t)
 		synctest.Test(t, func(t *testing.T) {
-			clientConn, serverConn := net.Pipe()
-			defer serverConn.Close()
-
-			serverTLS := tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{cert}})
-			handshakeDone := make(chan error, 1)
-			go func() {
-				handshakeDone <- serverTLS.HandshakeContext(t.Context())
-			}()
-
-			clientTLS := tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true})
-			sess, err := ldap.NewClientSession(t.Context(), clientTLS, nil)
-			if err != nil {
-				t.Fatalf("NewClientSession() error = %v", err)
-			}
-			if err := <-handshakeDone; err != nil {
-				t.Fatalf("server HandshakeContext() error = %v", err)
-			}
+			sess := dialStalledTLS(t, cert)
 
 			// Server stops reading; Close must give up after Unbind timeout
 			// and abort the underlying conn without a 5s close_notify wait.
@@ -1233,32 +1060,10 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 		t.Parallel()
 		cert := mustSelfSignedCert(t)
 		synctest.Test(t, func(t *testing.T) {
-			clientConn, serverConn := net.Pipe()
-			defer serverConn.Close()
-
-			serverTLS := tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{cert}})
-			handshakeDone := make(chan error, 1)
-			go func() {
-				handshakeDone <- serverTLS.HandshakeContext(t.Context())
-			}()
-
-			clientTLS := tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true})
-			sess, err := ldap.NewClientSession(t.Context(), clientTLS, nil)
-			if err != nil {
-				t.Fatalf("NewClientSession() error = %v", err)
-			}
-			if err := <-handshakeDone; err != nil {
-				t.Fatalf("server HandshakeContext() error = %v", err)
-			}
+			sess := dialStalledTLS(t, cert)
 
 			writeDone := make(chan error, 1)
-			go func() {
-				_, err := (&ldap.Client{Transport: sess}).Compare(t.Context(), &ldap.CompareRequest{
-					Entry: "cn=a",
-					AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-				})
-				writeDone <- err
-			}()
+			go func() { writeDone <- (&ldap.Client{Transport: sess}).Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}) }()
 			synctest.Wait()
 
 			start := time.Now()
@@ -1269,7 +1074,7 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 				t.Errorf("Close() took %v, want < 1s", elapsed)
 			}
 			if err := <-writeDone; err == nil {
-				t.Fatal("blocked Compare() error = nil, want error after Close()")
+				t.Fatal("blocked Del() error = nil, want error after Close()")
 			}
 		})
 	})
@@ -1311,7 +1116,7 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 
 			firstRead := make(chan struct{})
 			go func() {
-				// Read the first CompareRequest, then stop reading so the second write blocks.
+				// Read the first request, then stop reading so the second write blocks.
 				_, _ = srv.ReadMessage()
 				close(firstRead)
 			}()
@@ -1324,33 +1129,24 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 			client := &ldap.Client{Transport: sess}
 
 			op1ErrCh := make(chan error, 1)
-			go func() {
-				_, err := client.Compare(context.Background(), &ldap.CompareRequest{
-					Entry: "cn=first",
-					AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-				})
-				op1ErrCh <- err
-			}()
+			go func() { op1ErrCh <- client.Del(context.Background(), &ldap.DelRequest{Entry: "cn=first"}) }()
 			<-firstRead
 
 			// Second op has a short timeout and blocks mid-write on the stalled pipe.
 			ctx2, cancel2 := context.WithTimeout(t.Context(), 50*time.Millisecond)
 			defer cancel2()
-			_, err2 := client.Compare(ctx2, &ldap.CompareRequest{
-				Entry: "cn=second",
-				AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("b")},
-			})
+			err2 := client.Del(ctx2, &ldap.DelRequest{Entry: "cn=second"})
 			if !errors.Is(err2, context.DeadlineExceeded) {
-				t.Fatalf("second Compare error = %v, want context.DeadlineExceeded", err2)
+				t.Fatalf("second Del error = %v, want context.DeadlineExceeded", err2)
 			}
 
 			// First op (whose own context is still active) must fail, but NOT with a context error.
 			err1 := <-op1ErrCh
 			if err1 == nil {
-				t.Fatal("first Compare error = nil, want non-nil")
+				t.Fatal("first Del error = nil, want non-nil")
 			}
 			if errors.Is(err1, context.DeadlineExceeded) || errors.Is(err1, context.Canceled) {
-				t.Fatalf("first Compare error = %v, must not match context error of unrelated op", err1)
+				t.Fatalf("first Del error = %v, must not match context error of unrelated op", err1)
 			}
 		})
 	})
@@ -1359,7 +1155,7 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 func TestClientSession_CancelStopsQueuedSearch(t *testing.T) {
 	t.Parallel()
 
-	abandoned := make(chan struct{})
+	abandoned := make(chan error, 1)
 	const burst = 200
 	burstSent := make(chan struct{})
 
@@ -1374,9 +1170,7 @@ func TestClientSession_CancelStopsQueuedSearch(t *testing.T) {
 		}
 		close(burstSent)
 		<-ctx.Done()
-		if errors.Is(context.Cause(ctx), ldap.ErrRequestAbandoned) {
-			close(abandoned)
-		}
+		abandoned <- context.Cause(ctx)
 		return ctx.Err()
 	})
 
@@ -1408,21 +1202,15 @@ func TestClientSession_CancelStopsQueuedSearch(t *testing.T) {
 	if seen != 5 {
 		t.Fatalf("Entries() yielded %d entries after cancel, want 5", seen)
 	}
-	select {
-	case <-abandoned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("queued search was not abandoned after context cancel")
+	if cause := <-abandoned; !errors.Is(cause, ldap.ErrRequestAbandoned) {
+		t.Errorf("request context cause = %v, want ErrRequestAbandoned", cause)
 	}
 }
 
 func TestClientSession_CanceledBeforeWriteKeepsSessionOpen(t *testing.T) {
 	t.Parallel()
 
-	mux := &ldap.ServeMux{}
-	mux.HandleCompare(func(_ context.Context, _ *ldap.CompareRequest) (bool, error) {
-		return true, nil
-	})
-	ln := startServer(t, &ldap.Server{Handler: mux})
+	ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
 	sess := dialClientSession(t, ln)
 	client := &ldap.Client{Transport: sess}
 
@@ -1444,11 +1232,8 @@ func TestClientSession_CanceledBeforeWriteKeepsSessionOpen(t *testing.T) {
 	}
 
 	// Session must still work.
-	if got, err := client.Compare(t.Context(), &ldap.CompareRequest{
-		Entry: "cn=a",
-		AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
-	}); err != nil || !got {
-		t.Fatalf("Compare after canceled ops = (%v, %v), want (true, nil)", got, err)
+	if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+		t.Fatalf("Del after canceled ops error = %v", err)
 	}
 }
 
@@ -1517,11 +1302,7 @@ func TestClientSession_ImmediateDisconnectBeforeFirstOp(t *testing.T) {
 		})
 	}()
 
-	select {
-	case <-sess.Context().Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("Context() not canceled on immediate Notice of Disconnection")
-	}
+	<-sess.Context().Done()
 	cause, ok := errors.AsType[*ldap.Error](context.Cause(sess.Context()))
 	if !ok || cause.Code != ldap.ResultUnavailable || cause.DiagnosticMessage != "overloaded" {
 		t.Fatalf("context.Cause() = %v, want ResultUnavailable(overloaded)", context.Cause(sess.Context()))

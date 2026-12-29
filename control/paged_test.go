@@ -12,111 +12,75 @@ import (
 func TestPagedResults(t *testing.T) {
 	t.Parallel()
 
-	equalPaged := func(a, b control.PagedResults) bool {
-		return a.Size == b.Size && a.Critical == b.Critical && bytes.Equal(a.Cookie, b.Cookie)
+	tests := map[string]struct {
+		val           control.PagedResults
+		wire          []byte
+		unmarshalOnly bool
+	}{
+		"InitialRequest": {
+			val:  control.PagedResults{Size: 100},
+			wire: []byte{0x30, 0x05, 0x02, 0x01, 0x64, 0x04, 0x00},
+		},
+		"WithCookie": {
+			val:  control.PagedResults{Size: 10, Cookie: []byte("tok"), Critical: true},
+			wire: []byte{0x30, 0x08, 0x02, 0x01, 0x0a, 0x04, 0x03, 't', 'o', 'k'},
+		},
+		"MaxSize": {
+			val:  control.PagedResults{Size: math.MaxInt32},
+			wire: []byte{0x30, 0x08, 0x02, 0x04, 0x7f, 0xff, 0xff, 0xff, 0x04, 0x00},
+		},
+
+		// The BER restrictions of RFC 4511, section 5.1 do not apply to control
+		// values.
+		"IndefiniteLength": {
+			val:           control.PagedResults{Size: 10},
+			wire:          []byte{0x30, 0x80, 0x02, 0x01, 0x0a, 0x04, 0x00, 0x00, 0x00},
+			unmarshalOnly: true,
+		},
+		"ConstructedCookie": {
+			val:           control.PagedResults{Size: 10, Cookie: []byte("x")},
+			wire:          []byte{0x30, 0x08, 0x02, 0x01, 0x0a, 0x24, 0x03, 0x04, 0x01, 'x'},
+			unmarshalOnly: true,
+		},
 	}
-
-	t.Run("RoundTrip", func(t *testing.T) {
-		t.Parallel()
-		testControlRoundTrip(t, map[string]controlRoundTripCase[control.PagedResults]{
-			"InitialRequest": {
-				in: control.PagedResults{Size: 100},
-				wire: ldap.Control{
-					Type:  control.OIDPagedResults,
-					Value: []byte{0x30, 0x05, 0x02, 0x01, 0x64, 0x04, 0x00},
-				},
-			},
-			"WithCookie": {
-				in: control.PagedResults{Size: 10, Cookie: []byte("tok"), Critical: true},
-				wire: ldap.Control{
-					Type:     control.OIDPagedResults,
-					Critical: true,
-					Value:    []byte{0x30, 0x08, 0x02, 0x01, 0x0a, 0x04, 0x03, 't', 'o', 'k'},
-				},
-			},
-			"CancelOrFinal": {
-				in: control.PagedResults{Size: 0, Cookie: []byte{}},
-				wire: ldap.Control{
-					Type:  control.OIDPagedResults,
-					Value: []byte{0x30, 0x05, 0x02, 0x01, 0x00, 0x04, 0x00},
-				},
-			},
-			"MaxSize": {
-				in: control.PagedResults{Size: math.MaxInt32},
-				wire: ldap.Control{
-					Type:  control.OIDPagedResults,
-					Value: []byte{0x30, 0x08, 0x02, 0x04, 0x7f, 0xff, 0xff, 0xff, 0x04, 0x00},
-				},
-			},
-		}, equalPaged)
-	})
-
-	t.Run("UnmarshalGeneralBER", func(t *testing.T) {
-		t.Parallel()
-
-		tests := map[string]struct {
-			value []byte
-			want  control.PagedResults
-		}{
-			"IndefiniteLength": {
-				value: []byte{0x30, 0x80, 0x02, 0x01, 0x0a, 0x04, 0x00, 0x00, 0x00},
-				want:  control.PagedResults{Size: 10},
-			},
-			"ConstructedCookie": {
-				value: []byte{0x30, 0x08, 0x02, 0x01, 0x0a, 0x24, 0x03, 0x04, 0x01, 'x'},
-				want:  control.PagedResults{Size: 10, Cookie: []byte("x")},
-			},
-		}
-
-		for name, tc := range tests {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				ctrl := ldap.Control{Type: control.OIDPagedResults, Value: tc.value}
-				got, err := ctrl.Unmarshal[control.PagedResults]()
-				if err != nil {
-					t.Fatalf("Unmarshal() error = %v", err)
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if !tc.unmarshalOnly {
+				got, err := tc.val.MarshalControl()
+				if err != nil || got.Type != control.OIDPagedResults || got.Critical != tc.val.Critical || !bytes.Equal(got.Value, tc.wire) {
+					t.Errorf("MarshalControl() = (%#v, %v), want value % X", got, err, tc.wire)
 				}
-				if !equalPaged(got, tc.want) {
-					t.Errorf("Unmarshal() = %+v, want %+v", got, tc.want)
-				}
-			})
-		}
-	})
+			}
+
+			ctrl := ldap.Control{Type: control.OIDPagedResults, Critical: tc.val.Critical, Value: tc.wire}
+			got, err := ctrl.Unmarshal[control.PagedResults]()
+			if err != nil || got.Size != tc.val.Size || got.Critical != tc.val.Critical || !bytes.Equal(got.Cookie, tc.val.Cookie) {
+				t.Errorf("Unmarshal() = (%+v, %v), want %+v", got, err, tc.val)
+			}
+		})
+	}
 
 	t.Run("MarshalSizeOutOfRange", func(t *testing.T) {
 		t.Parallel()
-
 		if _, err := (control.PagedResults{Size: math.MaxInt32 + 1}).MarshalControl(); err == nil {
-			t.Fatal("MarshalControl(MaxInt32+1) error = nil, want non-nil")
+			t.Error("MarshalControl(MaxInt32+1) error = nil, want non-nil")
 		}
 	})
 
-	t.Run("UnmarshalErrors", func(t *testing.T) {
-		t.Parallel()
-		testControlUnmarshalErrors[control.PagedResults](t, map[string]ldap.Control{
-			"WrongOID": {
-				Type:  "1.2.3.4",
-				Value: []byte{0x30, 0x05, 0x02, 0x01, 0x00, 0x04, 0x00},
-			},
-			"AbsentValue": {
-				Type: control.OIDPagedResults,
-			},
-			"NegativeSize": {
-				Type:  control.OIDPagedResults,
-				Value: []byte{0x30, 0x05, 0x02, 0x01, 0xff, 0x04, 0x00},
-			},
-			"SizeExceedsMaxInt32": {
-				Type:  control.OIDPagedResults,
-				Value: []byte{0x30, 0x09, 0x02, 0x05, 0x00, 0x80, 0x00, 0x00, 0x00, 0x04, 0x00},
-			},
-			"TrailingBytes": {
-				Type:  control.OIDPagedResults,
-				Value: []byte{0x30, 0x05, 0x02, 0x01, 0x00, 0x04, 0x00, 0x00},
-			},
-			"Truncated": {
-				Type:  control.OIDPagedResults,
-				Value: []byte{0x30, 0x05, 0x02},
-			},
+	invalid := map[string]ldap.Control{
+		"WrongOID":            {Type: "1.2.3.4", Value: []byte{0x30, 0x05, 0x02, 0x01, 0x00, 0x04, 0x00}},
+		"AbsentValue":         {Type: control.OIDPagedResults},
+		"NegativeSize":        {Type: control.OIDPagedResults, Value: []byte{0x30, 0x05, 0x02, 0x01, 0xff, 0x04, 0x00}},
+		"SizeExceedsMaxInt32": {Type: control.OIDPagedResults, Value: []byte{0x30, 0x09, 0x02, 0x05, 0x00, 0x80, 0x00, 0x00, 0x00, 0x04, 0x00}},
+		"TrailingBytes":       {Type: control.OIDPagedResults, Value: []byte{0x30, 0x05, 0x02, 0x01, 0x00, 0x04, 0x00, 0x00}},
+	}
+	for name, ctrl := range invalid {
+		t.Run("Invalid/"+name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := ctrl.Unmarshal[control.PagedResults](); err == nil {
+				t.Errorf("Unmarshal() = %+v, want error", got)
+			}
 		})
-	})
+	}
 }

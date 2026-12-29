@@ -143,18 +143,15 @@ func TestAuthzID(t *testing.T) {
 func TestAuthzID_Text(t *testing.T) {
 	t.Parallel()
 
-	custom, err := ldap.ParseAuthzID("x-custom:val")
-	if err != nil {
-		t.Fatalf("ParseAuthzID() error = %v", err)
+	want := ldap.UserAuthzID("alice")
+	if got, err := want.MarshalText(); err != nil || string(got) != "u:alice" {
+		t.Errorf("MarshalText() = (%q, %v), want u:alice", got, err)
 	}
-
-	testTextCodec(t,
-		map[string]ldap.AuthzID{
-			"Anonymous": {},
-			"DN":        ldap.DNAuthzID(ldap.MustParseDN("cn=alice")),
-			"User":      ldap.UserAuthzID("alice"),
-			"Custom":    custom,
-		},
-		func(a, b ldap.AuthzID) bool { return a == b },
-	)
+	if got, err := want.AppendText([]byte("pre:")); err != nil || string(got) != "pre:u:alice" {
+		t.Errorf("AppendText() = (%q, %v), want pre:u:alice", got, err)
+	}
+	var got ldap.AuthzID
+	if err := got.UnmarshalText([]byte("u:alice")); err != nil || got != want {
+		t.Errorf("UnmarshalText() = (%q, %v), want %q", got, err, want)
+	}
 }

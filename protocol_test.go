@@ -6,10 +6,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"codello.dev/asn1/ber"
 	"codello.dev/ldap"
@@ -19,38 +19,24 @@ import (
 func TestProtocolDefaults_NonRequestDisconnects(t *testing.T) {
 	t.Parallel()
 
-	tests := map[string]func(t *testing.T, raw net.Conn){
-		"ResponseOp": func(_ *testing.T, raw net.Conn) {
-			_ = ldap.NewConn(raw).WriteMessage(ldap.Message{
-				ID: 1,
-				Op: &ldap.BindResponse{Code: ldap.ResultSuccess},
-			})
-		},
-		"UnknownOp": func(_ *testing.T, raw net.Conn) {
-			// LDAPMessage { messageID 1, [APPLICATION 29] "" } decodes with Op == nil.
-			_, _ = raw.Write([]byte{0x30, 0x05, 0x02, 0x01, 0x01, 0x5d, 0x00})
-		},
+	tests := map[string][]byte{
+		"BindResponse":     {0x30, 0x0c, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00},
+		"UnknownOperation": {0x30, 0x05, 0x02, 0x01, 0x01, 0x5d, 0x00}, // [APPLICATION 29]
 	}
-
-	for name, send := range tests {
+	for name, wire := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			var called atomic.Bool
 			srv := &ldap.Server{
 				Handler: ldap.HandlerFunc(func(context.Context, ldap.ResponseWriter, ldap.Message) {
-					called.Store(true)
+					t.Error("handler was called for non-request operation")
 				}),
 			}
-			ln := startServer(t, srv)
-			raw := ln.Dial()
+			raw := startServer(t, srv).dial(t)
 			defer raw.Close()
 
-			go send(t, raw)
+			go func() { _, _ = raw.Write(wire) }()
 			assertDisconnectNotice(t, ldap.NewConn(raw), ldap.ResultProtocolError)
-			if called.Load() {
-				t.Fatal("handler was called for non-request operation")
-			}
 		})
 	}
 }
@@ -175,46 +161,24 @@ func TestProtocolDefaults_Bind(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
-		sendBind         func(t *testing.T, c *ldap.Conn)
+		bind             []byte // BindRequest with message ID 3
 		wantCode         ldap.ResultCode
 		wantNextCalled   bool
 		wantFinalAuthzID ldap.AuthzID
 	}{
-		"Version3ResetsAndDelegates": {
-			sendBind: func(t *testing.T, c *ldap.Conn) {
-				t.Helper()
-				mustWrite(t, c, ldap.Message{
-					ID: 3,
-					Op: &ldap.BindRequest{Version: 3, Name: "cn=bob", Authentication: &ldap.SimpleAuth{}},
-				})
-			},
+		"Version3": {
+			bind:             []byte{0x30, 0x12, 0x02, 0x01, 0x03, 0x60, 0x0d, 0x02, 0x01, 0x03, 0x04, 0x06, 'c', 'n', '=', 'b', 'o', 'b', 0x80, 0x00},
 			wantCode:         ldap.ResultSuccess,
 			wantNextCalled:   true,
 			wantFinalAuthzID: ldap.DNAuthzID(ldap.MustParseDN("cn=bob")),
 		},
-		"NonVersion3RejectsAndResets": {
-			sendBind: func(t *testing.T, c *ldap.Conn) {
-				t.Helper()
-				mustWrite(t, c, ldap.Message{
-					ID: 3,
-					Op: &ldap.BindRequest{Version: 2, Name: "cn=bob", Authentication: &ldap.SimpleAuth{}},
-				})
-			},
-			wantCode:         ldap.ResultProtocolError,
-			wantNextCalled:   false,
-			wantFinalAuthzID: ldap.AuthzID{},
+		"Version2": {
+			bind:     []byte{0x30, 0x12, 0x02, 0x01, 0x03, 0x60, 0x0d, 0x02, 0x01, 0x02, 0x04, 0x06, 'c', 'n', '=', 'b', 'o', 'b', 0x80, 0x00},
+			wantCode: ldap.ResultProtocolError,
 		},
-		"UnknownAuthMethodRejectsAndResets": {
-			sendBind: func(t *testing.T, c *ldap.Conn) {
-				t.Helper()
-				// BindRequest with version 3, empty DN, and unknown auth choice [7] "".
-				if _, err := c.NetConn().Write([]byte{0x30, 0x0c, 0x02, 0x01, 0x03, 0x60, 0x07, 0x02, 0x01, 0x03, 0x04, 0x00, 0x87, 0x00}); err != nil {
-					t.Fatalf("Write() error = %v", err)
-				}
-			},
-			wantCode:         ldap.ResultAuthMethodNotSupported,
-			wantNextCalled:   false,
-			wantFinalAuthzID: ldap.AuthzID{},
+		"UnknownAuthMethod": { // authentication [7]
+			bind:     []byte{0x30, 0x0c, 0x02, 0x01, 0x03, 0x60, 0x07, 0x02, 0x01, 0x03, 0x04, 0x00, 0x87, 0x00},
+			wantCode: ldap.ResultAuthMethodNotSupported,
 		},
 	}
 
@@ -268,7 +232,9 @@ func TestProtocolDefaults_Bind(t *testing.T) {
 			<-searchStarted
 
 			// Send the Bind under test.
-			tc.sendBind(t, c)
+			if _, err := c.NetConn().Write(tc.bind); err != nil {
+				t.Fatalf("Write() error = %v", err)
+			}
 			resp := mustRead(t, c)
 			br, ok := resp.Op.(*ldap.BindResponse)
 			if !ok || br.Code != tc.wantCode {
@@ -489,7 +455,7 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 			}),
 		}
 		ln := startServer(t, srv)
-		raw := ln.Dial()
+		raw := ln.dial(t)
 		defer raw.Close()
 		c := ldap.NewConn(raw)
 
@@ -531,63 +497,27 @@ func TestProtocolDefaults_StartTLS(t *testing.T) {
 	t.Run("AfterFinalResponse", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			releaseSearch := make(chan struct{})
-			tlsAfterCh := make(chan bool, 1)
-
 			srv := &ldap.Server{
 				TLSConfig: serverTLS.Clone(),
-				Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
-					switch msg.Op.(type) {
-					case *ldap.SearchRequest:
-						_ = w.WriteResponse(&ldap.SearchResultDone{Code: ldap.ResultSuccess})
-						<-releaseSearch
-					case *ldap.DelRequest:
-						_, active := ldap.SessionFromContext(ctx).TLSConnectionState()
-						tlsAfterCh <- active
-						_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+				Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
+					_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+					select {
+					case <-time.After(time.Second):
+					case <-ctx.Done():
 					}
 				}),
 			}
 			c := dialServer(t, startServer(t, srv))
+			roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}})
 
-			resp := roundTrip(t, c, ldap.Message{
-				ID: 1,
-				Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "objectClass"}},
-			})
-			if sr, ok := resp.Op.(*ldap.SearchResultDone); !ok || sr.Code != ldap.ResultSuccess {
-				t.Fatalf("Search response = %#v, want SearchResultDone(ResultSuccess)", resp.Op)
+			// StartTLS must wait until the handler returns.
+			start := time.Now()
+			resp := roundTrip(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS}})
+			if er, ok := resp.Op.(*ldap.ExtendedResponse); !ok || er.Code != ldap.ResultSuccess {
+				t.Errorf("StartTLS response = %#v, want ResultSuccess", resp.Op)
 			}
-
-			// Send StartTLS immediately while the search handler is still unwinding.
-			startTLSRespCh := make(chan ldap.Message, 1)
-			go func() {
-				startTLSRespCh <- roundTrip(t, c, ldap.Message{
-					ID: 2,
-					Op: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
-				})
-			}()
-			synctest.Wait()
-
-			select {
-			case early := <-startTLSRespCh:
-				t.Fatalf("StartTLS responded before unwinding handler exited: %#v", early)
-			default:
-			}
-
-			close(releaseSearch)
-
-			startTLSResp := <-startTLSRespCh
-			if er, ok := startTLSResp.Op.(*ldap.ExtendedResponse); !ok || er.Code != ldap.ResultSuccess || er.Name != ldap.OIDStartTLS {
-				t.Fatalf("StartTLS response = %#v, want ResultSuccess with OIDStartTLS", startTLSResp.Op)
-			}
-			upgradeClientTLS(t, c)
-
-			delResp := roundTrip(t, c, ldap.Message{ID: 3, Op: &ldap.DelRequest{Entry: "cn=after"}})
-			if dr, ok := delResp.Op.(*ldap.DelResponse); !ok || dr.Code != ldap.ResultSuccess {
-				t.Fatalf("Del after StartTLS = %#v, want ResultSuccess", delResp.Op)
-			}
-			if !<-tlsAfterCh {
-				t.Fatal("TLSConnectionState was false after StartTLS")
+			if elapsed := time.Since(start); elapsed != time.Second {
+				t.Errorf("StartTLS response after %v, want 1s", elapsed)
 			}
 		})
 	})

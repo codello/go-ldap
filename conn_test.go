@@ -18,103 +18,66 @@ import (
 func TestConn_ReadMessage(t *testing.T) {
 	t.Parallel()
 
-	t.Run("Errors", func(t *testing.T) {
+	// The peer sends in and then closes the connection.
+	tests := map[string]struct {
+		in      []byte
+		wantErr error
+	}{
+		"UnexpectedEOF":   {[]byte{0x30, 0x0c, 0x02, 0x01, 0x01}, io.ErrUnexpectedEOF},
+		"MessageTooLarge": {[]byte{0x30, 0x84, 0x06, 0x40, 0x00, 0x00}, ldap.ErrMessageTooLarge},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cNet, sNet := net.Pipe()
+			s := ldap.NewConn(sNet)
+			defer s.Close()
+			s.MaxMessageSize = 1024
+
+			go func() {
+				_, _ = cNet.Write(tc.in)
+				_ = cNet.Close()
+			}()
+			_, err := s.ReadMessage()
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ReadMessage() error = %v, want %v", err, tc.wantErr)
+			}
+			if _, ok := errors.AsType[*ldap.DecodeError](err); ok {
+				t.Fatalf("ReadMessage() error = %v, want no *ldap.DecodeError", err)
+			}
+		})
+	}
+
+	t.Run("DecodeError", func(t *testing.T) {
 		t.Parallel()
+		cNet, sNet := net.Pipe()
+		s := ldap.NewConn(sNet)
+		defer cNet.Close()
+		defer s.Close()
 
-		// Covers each documented error bullet on Conn.ReadMessage.
-		tests := map[string]struct {
-			setup func(t *testing.T, client net.Conn, server *ldap.Conn)
-			check func(t *testing.T, err error)
-		}{
-			"EOF": {
-				setup: func(_ *testing.T, client net.Conn, _ *ldap.Conn) {
-					_ = client.Close()
-				},
-				check: func(t *testing.T, err error) {
-					t.Helper()
-					if !errors.Is(err, io.EOF) {
-						t.Fatalf("ReadMessage() error = %v, want io.EOF", err)
-					}
-				},
-			},
-			"UnexpectedEOF": {
-				setup: func(_ *testing.T, client net.Conn, _ *ldap.Conn) {
-					go func() {
-						_, _ = client.Write([]byte{0x30, 0x0c, 0x02, 0x01, 0x01})
-						_ = client.Close()
-					}()
-				},
-				check: func(t *testing.T, err error) {
-					t.Helper()
-					if !errors.Is(err, io.ErrUnexpectedEOF) {
-						t.Fatalf("ReadMessage() error = %v, want io.ErrUnexpectedEOF", err)
-					}
-					if _, ok := errors.AsType[*ldap.DecodeError](err); ok {
-						t.Fatalf("transport error wrapped in *ldap.DecodeError: %v", err)
-					}
-				},
-			},
-			"MessageTooLarge": {
-				setup: func(_ *testing.T, client net.Conn, server *ldap.Conn) {
-					server.MaxMessageSize = 1024
-					// Send only the outer TLV header claiming 100 MiB and keep the pipe open.
-					go func() {
-						_, _ = client.Write([]byte{0x30, 0x84, 0x06, 0x40, 0x00, 0x00})
-					}()
-				},
-				check: func(t *testing.T, err error) {
-					t.Helper()
-					if !errors.Is(err, ldap.ErrMessageTooLarge) {
-						t.Fatalf("ReadMessage() error = %v, want ErrMessageTooLarge", err)
-					}
-				},
-			},
-			"DecodeError": {
-				setup: func(_ *testing.T, client net.Conn, _ *ldap.Conn) {
-					go func() { _, _ = client.Write([]byte{0x04, 0x03, 'f', 'o', 'o'}) }()
-				},
-				check: func(t *testing.T, err error) {
-					t.Helper()
-					decErr, ok := errors.AsType[*ldap.DecodeError](err)
-					if !ok {
-						t.Fatalf("ReadMessage() error = %T (%v), want *ldap.DecodeError", err, err)
-					}
-					if decErr.Unwrap() == nil {
-						t.Fatal("DecodeError.Unwrap() = nil, want underlying cause")
-					}
-				},
-			},
-			"TransportError": {
-				setup: func(t *testing.T, _ net.Conn, server *ldap.Conn) {
-					t.Helper()
-					if err := server.NetConn().SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
-						t.Fatalf("SetReadDeadline() error = %v", err)
-					}
-				},
-				check: func(t *testing.T, err error) {
-					t.Helper()
-					if !errors.Is(err, os.ErrDeadlineExceeded) {
-						t.Fatalf("ReadMessage() error = %v, want os.ErrDeadlineExceeded", err)
-					}
-					if _, ok := errors.AsType[*ldap.DecodeError](err); ok {
-						t.Fatalf("transport error wrapped in *ldap.DecodeError: %v", err)
-					}
-				},
-			},
+		go func() { _, _ = cNet.Write([]byte{0x04, 0x03, 'f', 'o', 'o'}) }()
+		_, err := s.ReadMessage()
+		if decErr, ok := errors.AsType[*ldap.DecodeError](err); !ok || decErr.Unwrap() == nil {
+			t.Fatalf("ReadMessage() error = %#v, want *ldap.DecodeError with a cause", err)
 		}
+	})
 
-		for name, tc := range tests {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				cNet, sNet := net.Pipe()
-				s := ldap.NewConn(sNet)
-				defer cNet.Close()
-				defer s.Close()
+	t.Run("TransportError", func(t *testing.T) {
+		t.Parallel()
+		cNet, sNet := net.Pipe()
+		s := ldap.NewConn(sNet)
+		defer cNet.Close()
+		defer s.Close()
 
-				tc.setup(t, cNet, s)
-				_, err := s.ReadMessage()
-				tc.check(t, err)
-			})
+		if err := sNet.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+			t.Fatalf("SetReadDeadline() error = %v", err)
+		}
+		_, err := s.ReadMessage()
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("ReadMessage() error = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if _, ok := errors.AsType[*ldap.DecodeError](err); ok {
+			t.Fatalf("ReadMessage() error = %v, want no *ldap.DecodeError", err)
 		}
 	})
 

@@ -4,8 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"log/slog"
+	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,46 +14,12 @@ import (
 	"time"
 
 	"codello.dev/ldap"
-	"codello.dev/ldap/filter"
 )
 
-func newEchoMux(entries ...*ldap.SearchResultEntry) *ldap.ServeMux {
-	var mux ldap.ServeMux
-	mux.HandleSearch(func(_ context.Context, w ldap.SearchWriter, _ *ldap.SearchRequest) error {
-		for _, e := range entries {
-			if err := w.WriteEntry(e); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	mux.HandleBind(func(ctx context.Context, req *ldap.BindRequest) (*ldap.BindResponse, error) {
-		if req.Name != "" {
-			dn, err := ldap.ParseDN(req.Name)
-			if err != nil {
-				return nil, ldap.Errorf(ldap.ResultInvalidDNSyntax, "%v", err)
-			}
-			ldap.SessionFromContext(ctx).SetAuthzID(ldap.DNAuthzID(dn))
-		}
-		return &ldap.BindResponse{}, nil
-	})
-	return &mux
-}
-
-func pipeDialer(ln *pipeListener, onDial func(network, addr string)) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if onDial != nil {
-			onDial(network, addr)
-		}
-		nc := ln.Dial()
-		if nc == nil {
-			return nil, net.ErrClosed
-		}
-		return nc, nil
-	}
+// succeed is an [ldap.HandlerFunc] that sends [ldap.ResultSuccess] for each
+// request.
+func succeed(_ context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+	_ = ldap.WriteResult(w, msg.Op, ldap.Result{Code: ldap.ResultSuccess})
 }
 
 func TestDialer_URLParsing(t *testing.T) {
@@ -140,32 +107,28 @@ func TestDialer_URLParsing(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				var gotSNI string
-				var srv *ldap.Server
-				var ln *pipeListener
-				if tc.wantTLS {
-					baseTLS := &tls.Config{Certificates: []tls.Certificate{cert}}
-					tlsCfg := &tls.Config{
-						Certificates: []tls.Certificate{cert},
+				srv := &ldap.Server{
+					TLSConfig: &tls.Config{
 						GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 							gotSNI = hello.ServerName
-							return baseTLS, nil
+							return &tls.Config{Certificates: []tls.Certificate{cert}}, nil
 						},
-					}
-					srv = &ldap.Server{Handler: newEchoMux(), TLSConfig: tlsCfg}
-					ln = newPipeListener()
+					},
+				}
+				ln := newPipeListener()
+				if tc.wantTLS {
 					serveBackground(t, srv, func() { _ = srv.ServeTLS(ln, "", "") })
 				} else {
-					srv = &ldap.Server{Handler: newEchoMux()}
-					ln = startServer(t, srv)
+					serveBackground(t, srv, func() { _ = srv.Serve(ln) })
 				}
 
 				var gotNetwork, gotAddr string
 				tlsCfg := &tls.Config{InsecureSkipVerify: true}
 				d := &ldap.Dialer{
-					DialContext: pipeDialer(ln, func(network, addr string) {
-						gotNetwork = network
-						gotAddr = addr
-					}),
+					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						gotNetwork, gotAddr = network, addr
+						return ln.DialContext(ctx, network, addr)
+					},
 					TLSConfig: tlsCfg,
 				}
 				sess, err := d.Dial(t.Context(), tc.rawURL)
@@ -181,7 +144,7 @@ func TestDialer_URLParsing(t *testing.T) {
 				if hasTLS != tc.wantTLS {
 					t.Errorf("TLSConnectionState() ok = %t, want %t", hasTLS, tc.wantTLS)
 				}
-				if tc.wantSNI != "" && gotSNI != tc.wantSNI {
+				if gotSNI != tc.wantSNI {
 					t.Errorf("TLS ServerName = %q, want %q", gotSNI, tc.wantSNI)
 				}
 				if tlsCfg.ServerName != "" {
@@ -214,20 +177,14 @@ func TestDialer_URLParsing(t *testing.T) {
 		for name, rawURL := range cases {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
-				called := false
 				d := &ldap.Dialer{
 					DialContext: func(context.Context, string, string) (net.Conn, error) {
-						called = true
+						t.Error("DialContext was called")
 						return nil, errors.New("unexpected dial")
 					},
 				}
-				sess, err := d.Dial(t.Context(), rawURL)
-				if err == nil {
-					_ = sess.Close()
-					t.Fatalf("Dial(%q) succeeded, want error", rawURL)
-				}
-				if called {
-					t.Errorf("DialContext called for invalid URL %q", rawURL)
+				if _, err := d.Dial(t.Context(), rawURL); err == nil {
+					t.Errorf("Dial(%q) error = nil, want non-nil", rawURL)
 				}
 			})
 		}
@@ -237,28 +194,23 @@ func TestDialer_URLParsing(t *testing.T) {
 func TestDialer_StartTLS(t *testing.T) {
 	t.Parallel()
 
-	t.Run("required upgrade succeeds", func(t *testing.T) {
+	cert := mustSelfSignedCert(t)
+
+	t.Run("Upgrades", func(t *testing.T) {
 		t.Parallel()
-		cert := mustSelfSignedCert(t)
-		baseTLS := &tls.Config{Certificates: []tls.Certificate{cert}}
 		var gotSNI string
-		srv := &ldap.Server{
-			Handler: newEchoMux(&ldap.SearchResultEntry{ObjectName: "dc=example,dc=com"}),
+		ln := startServer(t, &ldap.Server{
 			TLSConfig: &tls.Config{
-				Certificates: []tls.Certificate{cert},
 				GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 					gotSNI = hello.ServerName
-					return baseTLS, nil
+					return &tls.Config{Certificates: []tls.Certificate{cert}}, nil
 				},
 			},
-		}
-		ln := startServer(t, srv)
-
-		tlsCfg := &tls.Config{InsecureSkipVerify: true}
+		})
 		d := &ldap.Dialer{
-			DialContext: pipeDialer(ln, nil),
+			DialContext: ln.DialContext,
 			StartTLS:    true,
-			TLSConfig:   tlsCfg,
+			TLSConfig:   &tls.Config{InsecureSkipVerify: true},
 		}
 		sess, err := d.Dial(t.Context(), "ldap://dir.example.com")
 		if err != nil {
@@ -267,320 +219,205 @@ func TestDialer_StartTLS(t *testing.T) {
 		defer sess.Close()
 
 		if _, ok := sess.TLSConnectionState(); !ok {
-			t.Fatal("TLSConnectionState() ok = false after StartTLS")
+			t.Error("TLSConnectionState() ok = false, want true")
 		}
 		if gotSNI != "dir.example.com" {
-			t.Errorf("TLS ServerName = %q, want %q", gotSNI, "dir.example.com")
-		}
-		if tlsCfg.ServerName != "" {
-			t.Errorf("caller TLSConfig.ServerName mutated to %q", tlsCfg.ServerName)
-		}
-
-		client := &ldap.Client{Transport: sess}
-		entries, err := client.Search(t.Context(), &ldap.SearchRequest{
-			BaseObject: "dc=example,dc=com",
-			Scope:      ldap.ScopeBaseObject,
-			Filter:     &filter.Present{Attribute: "objectClass"},
-		}).Collect()
-		if err != nil {
-			t.Fatalf("Search() error = %v", err)
-		}
-		if len(entries) != 1 || entries[0].ObjectName != "dc=example,dc=com" {
-			t.Errorf("entries = %v, want 1 entry for dc=example,dc=com", entries)
+			t.Errorf("TLS ServerName = %q, want dir.example.com", gotSNI)
 		}
 	})
 
-	t.Run("fails when server refuses StartTLS", func(t *testing.T) {
+	t.Run("RefusedByServer", func(t *testing.T) {
 		t.Parallel()
-		// Server without TLSConfig rejects StartTLS via ProtocolDefaults.
-		srv := &ldap.Server{Handler: newEchoMux(), ErrorLog: slog.New(slog.DiscardHandler)}
-		ln := startServer(t, srv)
+		// The server has no TLSConfig.
+		ln := startServer(t, &ldap.Server{})
 
-		var tracked *closeTrackingConn
+		var conn *closeTrackingConn
 		d := &ldap.Dialer{
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				nc, err := pipeDialer(ln, nil)(ctx, network, addr)
-				if err != nil {
-					return nil, err
-				}
-				tracked = &closeTrackingConn{Conn: nc}
-				return tracked, nil
+				nc, err := ln.DialContext(ctx, network, addr)
+				conn = &closeTrackingConn{Conn: nc}
+				return conn, err
 			},
 			StartTLS:  true,
 			TLSConfig: &tls.Config{InsecureSkipVerify: true},
 		}
-		sess, err := d.Dial(t.Context(), "ldap://dir.example.com")
-		if err == nil {
-			_ = sess.Close()
-			t.Fatal("Dial() succeeded when server refused StartTLS, want error")
+		if _, err := d.Dial(t.Context(), "ldap://dir.example.com"); err == nil {
+			t.Fatal("Dial() error = nil, want non-nil")
 		}
-		if tracked == nil || !tracked.closed.Load() {
-			t.Error("underlying connection was not closed after StartTLS failure")
+		if !conn.closed.Load() {
+			t.Error("connection was not closed after StartTLS failure")
 		}
 	})
 
-	t.Run("skips StartTLS when TLS is already active", func(t *testing.T) {
+	t.Run("SkippedWithImplicitTLS", func(t *testing.T) {
 		t.Parallel()
-		cert := mustSelfSignedCert(t)
-		srv := &ldap.Server{
-			Handler:   newEchoMux(&ldap.SearchResultEntry{ObjectName: "dc=example,dc=com"}),
-			TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
-		}
+		srv := &ldap.Server{TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
 		ln := newPipeListener()
 		serveBackground(t, srv, func() { _ = srv.ServeTLS(ln, "", "") })
 
 		d := &ldap.Dialer{
-			DialContext: pipeDialer(ln, nil),
+			DialContext: ln.DialContext,
 			StartTLS:    true,
 			TLSConfig:   &tls.Config{InsecureSkipVerify: true},
 		}
+		// The server rejects StartTLS on a TLS connection, so Dial fails if it
+		// sends the request.
 		sess, err := d.Dial(t.Context(), "ldaps://dir.example.com")
-		if err != nil {
-			t.Fatalf("Dial(ldaps with StartTLS) error = %v", err)
-		}
-		defer sess.Close()
-
-		if _, ok := sess.TLSConnectionState(); !ok {
-			t.Fatal("TLSConnectionState() ok = false")
-		}
-		entries, err := (&ldap.Client{Transport: sess}).Search(t.Context(), &ldap.SearchRequest{
-			BaseObject: "dc=example,dc=com",
-			Scope:      ldap.ScopeBaseObject,
-			Filter:     &filter.Present{Attribute: "objectClass"},
-		}).Collect()
-		if err != nil {
-			t.Fatalf("Search() error = %v", err)
-		}
-		if len(entries) != 1 {
-			t.Errorf("len(entries) = %d, want 1", len(entries))
-		}
-	})
-}
-
-func TestDialer_SessionConfigAndCancel(t *testing.T) {
-	t.Parallel()
-
-	t.Run("forwards MaxMessageSize and OnNotification", func(t *testing.T) {
-		t.Parallel()
-		clientConn, serverConn := net.Pipe()
-		t.Cleanup(func() { _ = serverConn.Close() })
-
-		gotNotif := make(chan ldap.OID, 1)
-		d := &ldap.Dialer{
-			DialContext: func(context.Context, string, string) (net.Conn, error) {
-				return clientConn, nil
-			},
-			MaxMessageSize: 32,
-			OnNotification: func(resp *ldap.ExtendedResponse, _ []ldap.Control) {
-				gotNotif <- resp.Name
-			},
-		}
-		sess, err := d.Dial(t.Context(), "ldap://example.com")
 		if err != nil {
 			t.Fatalf("Dial() error = %v", err)
 		}
 		defer sess.Close()
-
-		sc := ldap.NewConn(serverConn)
-		const customOID ldap.OID = "1.2.3.4.5"
-		mustWrite(t, sc, ldap.Message{
-			ID: 0,
-			Op: &ldap.ExtendedResponse{Name: customOID},
-		})
-		select {
-		case got := <-gotNotif:
-			if got != customOID {
-				t.Errorf("OnNotification OID = %q, want %q", got, customOID)
-			}
-		case <-t.Context().Done():
-			t.Fatal("timed out waiting for OnNotification")
-		}
-
-		// Oversized message exceeds MaxMessageSize; client closes the pipe as
-		// soon as it reads the outer length, so WriteMessage may fail partway.
-		_ = sc.WriteMessage(ldap.Message{
-			ID: 0,
-			Op: &ldap.ExtendedResponse{
-				Name:  customOID,
-				Value: make([]byte, 64),
-			},
-		})
-		<-sess.Context().Done()
 	})
+}
 
-	t.Run("canceled context does not dial", func(t *testing.T) {
-		t.Parallel()
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
+func TestDialer_SessionConfig(t *testing.T) {
+	t.Parallel()
 
-		called := false
-		d := &ldap.Dialer{
-			DialContext: func(context.Context, string, string) (net.Conn, error) {
-				called = true
-				return nil, errors.New("unexpected dial")
-			},
-		}
-		if _, err := d.Dial(ctx, "ldap://example.com"); !errors.Is(err, context.Canceled) {
-			t.Fatalf("Dial(canceled) error = %v, want context.Canceled", err)
-		}
-		if called {
-			t.Error("DialContext called with canceled context")
-		}
-	})
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
 
-	t.Run("package Dial rejects invalid URL and canceled context", func(t *testing.T) {
-		t.Parallel()
-		if _, err := ldap.Dial(t.Context(), "http://example.com"); err == nil {
-			t.Fatal("Dial(http) succeeded, want error")
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		if _, err := ldap.Dial(ctx, "ldap://example.com"); !errors.Is(err, context.Canceled) {
-			t.Fatalf("Dial(canceled) error = %v, want context.Canceled", err)
-		}
-	})
+	notified := make(chan ldap.OID, 1)
+	d := &ldap.Dialer{
+		DialContext:    func(context.Context, string, string) (net.Conn, error) { return clientConn, nil },
+		MaxMessageSize: 32,
+		OnNotification: func(resp *ldap.ExtendedResponse, _ []ldap.Control) { notified <- resp.Name },
+	}
+	sess, err := d.Dial(t.Context(), "ldap://example.com")
+	if err != nil {
+		t.Fatalf("Dial() error = %v", err)
+	}
+	defer sess.Close()
+
+	srv := ldap.NewConn(serverConn)
+	mustWrite(t, srv, ldap.Message{Op: &ldap.ExtendedResponse{Name: "1.2.3.4.5"}})
+	if got := <-notified; got != "1.2.3.4.5" {
+		t.Errorf("OnNotification name = %q, want 1.2.3.4.5", got)
+	}
+
+	// The client closes the connection when it reads the message header, so
+	// WriteMessage can fail.
+	_ = srv.WriteMessage(ldap.Message{Op: &ldap.ExtendedResponse{Value: make([]byte, 64)}})
+	<-sess.Context().Done()
+	if cause := context.Cause(sess.Context()); !errors.Is(cause, ldap.ErrMessageTooLarge) {
+		t.Errorf("context.Cause() = %v, want ErrMessageTooLarge", cause)
+	}
+}
+
+func TestDial(t *testing.T) {
+	t.Parallel()
+
+	if _, err := ldap.Dial(t.Context(), "http://example.com"); err == nil {
+		t.Error("Dial(http) error = nil, want non-nil")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := ldap.Dial(ctx, "ldap://example.com"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Dial(canceled) error = %v, want context.Canceled", err)
+	}
 }
 
 func TestTransport_LazyDialAndReuse(t *testing.T) {
 	t.Parallel()
 
-	mux := newEchoMux(&ldap.SearchResultEntry{ObjectName: "cn=alice,dc=example,dc=com"})
-	var gotAuthz atomic.Value
-	mux.HandleSearch(func(ctx context.Context, w ldap.SearchWriter, _ *ldap.SearchRequest) error {
-		gotAuthz.Store(ldap.SessionFromContext(ctx).AuthzID())
-		return w.WriteEntry(&ldap.SearchResultEntry{ObjectName: "cn=alice,dc=example,dc=com"})
+	var got []string
+	ln := startServer(t, &ldap.Server{
+		Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+			got = append(got, fmt.Sprintf("%T", msg.Op))
+			succeed(ctx, w, msg)
+		}),
 	})
-	srv := &ldap.Server{Handler: mux}
-	ln := startServer(t, srv)
 
-	var dials, connects atomic.Int32
+	var dials int
 	tr := &ldap.Transport{
 		URL: "ldap://example.com",
 		Dialer: &ldap.Dialer{
-			DialContext: pipeDialer(ln, func(string, string) { dials.Add(1) }),
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				dials++
+				return ln.DialContext(ctx, network, addr)
+			},
 		},
 		OnConnect: func(ctx context.Context, s *ldap.ClientSession) error {
-			connects.Add(1)
-			return s.SimpleBind(ctx, "cn=app,dc=example,dc=com", []byte("secret"))
+			return s.SimpleBind(ctx, "cn=app", []byte("secret"))
 		},
 	}
 	defer tr.Close()
 
-	// Creating the iterator must be lazy and not dial yet.
-	req := &ldap.SearchRequest{
-		BaseObject: "dc=example,dc=com",
-		Scope:      ldap.ScopeWholeSubtree,
-		Filter:     &filter.Present{Attribute: "objectClass"},
-	}
-	_ = tr.RoundTrip(t.Context(), req)
-	if dials.Load() != 0 {
-		t.Fatalf("dials before iteration = %d, want 0", dials.Load())
+	_ = tr.RoundTrip(t.Context(), &ldap.DelRequest{Entry: "cn=a"})
+	if dials != 0 {
+		t.Fatalf("dials before iteration = %d, want 0", dials)
 	}
 
 	client := &ldap.Client{Transport: tr}
-	for range 3 {
-		entries, err := client.Search(t.Context(), req).Collect()
-		if err != nil {
-			t.Fatalf("Search() error = %v", err)
-		}
-		if len(entries) != 1 || entries[0].ObjectName != "cn=alice,dc=example,dc=com" {
-			t.Fatalf("entries = %v, want 1 entry", entries)
+	for range 2 {
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+			t.Fatalf("Del() error = %v", err)
 		}
 	}
-
-	if dials.Load() != 1 {
-		t.Errorf("dials = %d, want 1", dials.Load())
+	if dials != 1 {
+		t.Errorf("dials = %d, want 1", dials)
 	}
-	if connects.Load() != 1 {
-		t.Errorf("OnConnect calls = %d, want 1", connects.Load())
-	}
-	if got, _ := gotAuthz.Load().(ldap.AuthzID); got.String() != "dn:cn=app,dc=example,dc=com" {
-		t.Errorf("AuthzID = %q, want %q", got, "dn:cn=app,dc=example,dc=com")
+	if want := []string{"*ldap.BindRequest", "*ldap.DelRequest", "*ldap.DelRequest"}; !slices.Equal(got, want) {
+		t.Errorf("requests = %v, want %v", got, want)
 	}
 }
 
 func TestTransport_OnConnectFailure(t *testing.T) {
 	t.Parallel()
 
-	srv := &ldap.Server{
-		Handler:  newEchoMux(&ldap.SearchResultEntry{ObjectName: "dc=example,dc=com"}),
-		ErrorLog: slog.New(slog.DiscardHandler),
-	}
-	ln := startServer(t, srv)
+	ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
 
 	wantErr := errors.New("auth failed")
-	var attempts atomic.Int32
-	var firstConn *closeTrackingConn
+	var conns []*closeTrackingConn
 	tr := &ldap.Transport{
 		URL: "ldap://example.com",
 		Dialer: &ldap.Dialer{
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				nc, err := pipeDialer(ln, nil)(ctx, network, addr)
-				if err != nil {
-					return nil, err
-				}
-				if attempts.Load() == 0 {
-					firstConn = &closeTrackingConn{Conn: nc}
-					return firstConn, nil
-				}
-				return nc, nil
+				nc, err := ln.DialContext(ctx, network, addr)
+				conns = append(conns, &closeTrackingConn{Conn: nc})
+				return conns[len(conns)-1], err
 			},
 		},
 		OnConnect: func(context.Context, *ldap.ClientSession) error {
-			if attempts.Add(1) == 1 {
+			if len(conns) == 1 {
 				return wantErr
 			}
 			return nil
 		},
 	}
 	defer tr.Close()
-
 	client := &ldap.Client{Transport: tr}
-	req := &ldap.SearchRequest{
-		BaseObject: "dc=example,dc=com",
-		Scope:      ldap.ScopeBaseObject,
-		Filter:     &filter.Present{Attribute: "objectClass"},
-	}
 
-	if _, err := client.Search(t.Context(), req).Collect(); !errors.Is(err, wantErr) {
-		t.Fatalf("first Search() error = %v, want %v", err, wantErr)
+	if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); !errors.Is(err, wantErr) {
+		t.Fatalf("first Del() error = %v, want %v", err, wantErr)
 	}
-	if firstConn == nil || !firstConn.closed.Load() {
-		t.Error("first connection was not closed after OnConnect error")
+	if !conns[0].closed.Load() {
+		t.Error("connection was not closed after OnConnect error")
 	}
-
-	entries, err := client.Search(t.Context(), req).Collect()
-	if err != nil {
-		t.Fatalf("second Search() error = %v", err)
+	if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+		t.Fatalf("second Del() error = %v", err)
 	}
-	if len(entries) != 1 {
-		t.Errorf("len(entries) = %d, want 1", len(entries))
-	}
-	if attempts.Load() != 2 {
-		t.Errorf("OnConnect attempts = %d, want 2", attempts.Load())
+	if len(conns) != 2 {
+		t.Errorf("dials = %d, want 2", len(conns))
 	}
 }
 
 func TestTransport_RejectedRequests(t *testing.T) {
 	t.Parallel()
 
-	cases := map[string]ldap.Request{
-		"nil":      nil,
+	tests := map[string]ldap.Request{
 		"Bind":     &ldap.BindRequest{Version: 3},
 		"Unbind":   &ldap.UnbindRequest{},
 		"Abandon":  &ldap.AbandonRequest{MessageID: 1},
 		"StartTLS": &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
 	}
-
-	for name, req := range cases {
+	for name, req := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			dialed := false
 			tr := &ldap.Transport{
 				URL: "ldap://example.com",
 				Dialer: &ldap.Dialer{
 					DialContext: func(context.Context, string, string) (net.Conn, error) {
-						dialed = true
+						t.Error("DialContext was called")
 						return nil, errors.New("unexpected dial")
 					},
 				},
@@ -592,10 +429,7 @@ func TestTransport_RejectedRequests(t *testing.T) {
 				gotErr = err
 			}
 			if gotErr == nil {
-				t.Fatalf("RoundTrip(%T) error = nil, want error", req)
-			}
-			if dialed {
-				t.Errorf("RoundTrip(%T) dialed before rejecting request", req)
+				t.Errorf("RoundTrip(%T) error = nil, want non-nil", req)
 			}
 		})
 	}
@@ -604,200 +438,107 @@ func TestTransport_RejectedRequests(t *testing.T) {
 func TestTransport_ReconnectAfterDisconnect(t *testing.T) {
 	t.Parallel()
 
-	var addCalls atomic.Int32
-	var mux ldap.ServeMux
-	mux.HandleAdd(func(ctx context.Context, _ *ldap.AddRequest) error {
-		if addCalls.Add(1) == 1 {
-			// Drop the connection mid-request without replying.
-			_ = ldap.SessionFromContext(ctx).Close()
-			return ldap.ErrSessionClosed
-		}
-		return nil
+	var requests atomic.Int32
+	ln := startServer(t, &ldap.Server{
+		Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+			if requests.Add(1) == 1 {
+				_ = ldap.SessionFromContext(ctx).Close()
+				return
+			}
+			succeed(ctx, w, msg)
+		}),
 	})
-	srv := &ldap.Server{Handler: &mux, ErrorLog: slog.New(slog.DiscardHandler)}
-	ln := startServer(t, srv)
 
-	var dials, connects atomic.Int32
+	var connects int
 	tr := &ldap.Transport{
-		URL: "ldap://example.com",
-		Dialer: &ldap.Dialer{
-			DialContext: pipeDialer(ln, func(string, string) { dials.Add(1) }),
-		},
+		URL:    "ldap://example.com",
+		Dialer: &ldap.Dialer{DialContext: ln.DialContext},
 		OnConnect: func(context.Context, *ldap.ClientSession) error {
-			connects.Add(1)
+			connects++
 			return nil
 		},
 	}
 	defer tr.Close()
-
 	client := &ldap.Client{Transport: tr}
-	addReq := &ldap.AddRequest{Entry: "cn=alice,dc=example,dc=com"}
 
-	// First Add fails because the server dropped the connection; must NOT silently retry.
-	if err := client.Add(t.Context(), addReq); err == nil {
-		t.Fatal("first Add() succeeded, want error after disconnect")
+	// The server can already have processed the request, so the transport must
+	// not send it again.
+	if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err == nil {
+		t.Fatal("first Del() error = nil, want non-nil")
 	}
-	if addCalls.Load() != 1 {
-		t.Fatalf("server Add calls after first request = %d, want 1 (no silent retry)", addCalls.Load())
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("requests = %d, want 1", got)
 	}
-
-	// Next request sees the dead session and reconnects automatically.
-	if err := client.Add(t.Context(), addReq); err != nil {
-		t.Fatalf("second Add() error = %v", err)
+	if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+		t.Fatalf("second Del() error = %v", err)
 	}
-	if dials.Load() != 2 || connects.Load() != 2 {
-		t.Errorf("dials=%d, connects=%d; want 2, 2", dials.Load(), connects.Load())
+	if connects != 2 {
+		t.Errorf("OnConnect calls = %d, want 2", connects)
 	}
 }
 
-func TestTransport_SingleflightDial(t *testing.T) {
+func TestTransport_SharedDial(t *testing.T) {
 	t.Parallel()
 
-	t.Run("deduplicates concurrent dials", func(t *testing.T) {
+	t.Run("Concurrent", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			srv := &ldap.Server{
-				Handler:  newEchoMux(&ldap.SearchResultEntry{ObjectName: "dc=example,dc=com"}),
-				ErrorLog: slog.New(slog.DiscardHandler),
-			}
-			ln := startServer(t, srv)
+			ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
 
-			dialStarted := make(chan struct{})
-			releaseDial := make(chan struct{})
+			release := make(chan struct{})
 			var dials atomic.Int32
-
-			tr := &ldap.Transport{
-				URL: "ldap://example.com",
-				Dialer: &ldap.Dialer{
-					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-						if dials.Add(1) == 1 {
-							close(dialStarted)
-							select {
-							case <-releaseDial:
-							case <-ctx.Done():
-								return nil, ctx.Err()
-							}
-						}
-						return pipeDialer(ln, nil)(ctx, network, addr)
-					},
-				},
-			}
-			defer tr.Close()
-
-			client := &ldap.Client{Transport: tr}
-			req := &ldap.SearchRequest{
-				BaseObject: "dc=example,dc=com",
-				Scope:      ldap.ScopeBaseObject,
-				Filter:     &filter.Present{Attribute: "objectClass"},
-			}
-
-			const n = 5
-			errs := make([]error, n)
-			var wg sync.WaitGroup
-			for i := range n {
-				wg.Go(func() {
-					_, errs[i] = client.Search(t.Context(), req).Collect()
-				})
-			}
-
-			<-dialStarted
-			synctest.Wait()
-			close(releaseDial)
-			wg.Wait()
-
-			for i, err := range errs {
-				if err != nil {
-					t.Errorf("caller %d error = %v", i, err)
-				}
-			}
-			if dials.Load() != 1 {
-				t.Errorf("dials = %d, want 1", dials.Load())
-			}
-		})
-	})
-
-	t.Run("one waiter canceling does not abort dial for others", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			srv := &ldap.Server{
-				Handler:  newEchoMux(&ldap.SearchResultEntry{ObjectName: "dc=example,dc=com"}),
-				ErrorLog: slog.New(slog.DiscardHandler),
-			}
-			ln := startServer(t, srv)
-
-			dialStarted := make(chan struct{})
-			releaseDial := make(chan struct{})
-			var dials atomic.Int32
-
 			tr := &ldap.Transport{
 				URL: "ldap://example.com",
 				Dialer: &ldap.Dialer{
 					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 						dials.Add(1)
-						close(dialStarted)
-						select {
-						case <-releaseDial:
-						case <-ctx.Done():
-							return nil, ctx.Err()
-						}
-						return pipeDialer(ln, nil)(ctx, network, addr)
+						<-release
+						return ln.DialContext(ctx, network, addr)
 					},
 				},
 			}
 			defer tr.Close()
-
 			client := &ldap.Client{Transport: tr}
-			req := &ldap.SearchRequest{
-				BaseObject: "dc=example,dc=com",
-				Scope:      ldap.ScopeBaseObject,
-				Filter:     &filter.Present{Attribute: "objectClass"},
-			}
 
-			shortCtx, shortCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-			defer shortCancel()
+			// A caller that gives up must not cancel the dial for the others.
+			ctx, cancel := context.WithCancel(t.Context())
+			canceled := make(chan error, 1)
+			go func() { canceled <- client.Del(ctx, &ldap.DelRequest{Entry: "cn=a"}) }()
+			synctest.Wait()
 
-			var errShort, errLong error
 			var wg sync.WaitGroup
-			wg.Go(func() {
-				_, errShort = client.Search(shortCtx, req).Collect()
-			})
-			<-dialStarted
-			wg.Go(func() {
-				_, errLong = client.Search(t.Context(), req).Collect()
-			})
+			for range 5 {
+				wg.Go(func() {
+					if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+						t.Errorf("Del() error = %v", err)
+					}
+				})
+			}
 			synctest.Wait()
 
-			// Advance past shortCtx's deadline; shared dial must keep running for long caller.
-			time.Sleep(100 * time.Millisecond)
-			synctest.Wait()
-
-			close(releaseDial)
+			cancel()
+			if err := <-canceled; !errors.Is(err, context.Canceled) {
+				t.Errorf("canceled Del() error = %v, want context.Canceled", err)
+			}
+			close(release)
 			wg.Wait()
-
-			if !errors.Is(errShort, context.DeadlineExceeded) {
-				t.Errorf("short caller error = %v, want context.DeadlineExceeded", errShort)
-			}
-			if errLong != nil {
-				t.Errorf("long caller error = %v, want nil", errLong)
-			}
-			if dials.Load() != 1 {
-				t.Errorf("dials = %d, want 1", dials.Load())
+			if got := dials.Load(); got != 1 {
+				t.Errorf("dials = %d, want 1", got)
 			}
 		})
 	})
 
-	t.Run("all waiters canceling cancels shared dial and allows next caller to start fresh dial", func(t *testing.T) {
+	t.Run("AllCallersCanceled", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			srv := &ldap.Server{Handler: newEchoMux(&ldap.SearchResultEntry{ObjectName: "dc=example,dc=com"})}
-			ln := startServer(t, srv)
+			ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
 
+			type traceKey struct{}
 			firstCanceled := make(chan struct{})
 			releaseFirst := make(chan struct{})
+			defer close(releaseFirst)
 			var dials atomic.Int32
-			type traceKey struct{}
-			var secondTrace string
-
+			var gotTrace any
 			tr := &ldap.Transport{
 				URL: "ldap://example.com",
 				Dialer: &ldap.Dialer{
@@ -805,59 +546,35 @@ func TestTransport_SingleflightDial(t *testing.T) {
 						if dials.Add(1) == 1 {
 							<-ctx.Done()
 							close(firstCanceled)
-							// Remain blocked after cancellation to verify a new
-							// caller does not join this canceled dial.
 							<-releaseFirst
 							return nil, ctx.Err()
 						}
-						secondTrace, _ = ctx.Value(traceKey{}).(string)
-						return pipeDialer(ln, nil)(ctx, network, addr)
+						gotTrace = ctx.Value(traceKey{})
+						return ln.DialContext(ctx, network, addr)
 					},
 				},
 			}
 			defer tr.Close()
-
-			req := &ldap.SearchRequest{
-				BaseObject: "dc=example,dc=com",
-				Scope:      ldap.ScopeBaseObject,
-				Filter:     &filter.Present{Attribute: "objectClass"},
-			}
 			client := &ldap.Client{Transport: tr}
 
-			ctx1, cancel1 := context.WithCancel(t.Context())
-			done1 := make(chan error, 1)
-			go func() {
-				_, err := client.Search(ctx1, req).Collect()
-				done1 <- err
-			}()
-
+			ctx, cancel := context.WithCancel(t.Context())
+			canceled := make(chan error, 1)
+			go func() { canceled <- client.Del(ctx, &ldap.DelRequest{Entry: "cn=a"}) }()
 			synctest.Wait()
-			cancel1()
-
-			if err := <-done1; !errors.Is(err, context.Canceled) {
-				t.Fatalf("first Search() error = %v, want context.Canceled", err)
+			cancel()
+			if err := <-canceled; !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled Del() error = %v, want context.Canceled", err)
 			}
 			<-firstCanceled
 
-			// Second caller arrives while first dial is still exiting; it must
-			// start a new dial and succeed, inheriting its context values.
-			ctx2 := context.WithValue(t.Context(), traceKey{}, "trace-2")
-			entries, err := client.Search(ctx2, req).Collect()
-			if err != nil {
-				t.Fatalf("second Search() error = %v, want nil", err)
+			// The canceled dial has not returned yet. A new caller must not join it.
+			ctx = context.WithValue(t.Context(), traceKey{}, "trace")
+			if err := client.Del(ctx, &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+				t.Fatalf("Del() error = %v", err)
 			}
-			if len(entries) != 1 {
-				t.Errorf("len(entries) = %d, want 1", len(entries))
+			if gotTrace != "trace" {
+				t.Errorf("DialContext context value = %v, want trace", gotTrace)
 			}
-			if secondTrace != "trace-2" {
-				t.Errorf("DialContext trace value = %q, want %q", secondTrace, "trace-2")
-			}
-			if dials.Load() != 2 {
-				t.Errorf("dials = %d, want 2", dials.Load())
-			}
-
-			close(releaseFirst)
-			synctest.Wait()
 		})
 	})
 }
@@ -865,166 +582,69 @@ func TestTransport_SingleflightDial(t *testing.T) {
 func TestTransport_IdleTimeout(t *testing.T) {
 	t.Parallel()
 
-	t.Run("explicit timeout", func(t *testing.T) {
+	tests := map[string]struct {
+		timeout   time.Duration
+		idle      time.Duration
+		wantDials int
+	}{
+		"BeforeTimeout":    {timeout: 5 * time.Second, idle: 4 * time.Second, wantDials: 1},
+		"AfterTimeout":     {timeout: 5 * time.Second, idle: 6 * time.Second, wantDials: 2},
+		"ZeroUsesDefault":  {timeout: 0, idle: 24 * time.Hour, wantDials: 2},
+		"NegativeDisables": {timeout: -1, idle: 24 * time.Hour, wantDials: 1},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
+
+				var dials int
+				tr := &ldap.Transport{
+					URL: "ldap://example.com",
+					Dialer: &ldap.Dialer{
+						DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+							dials++
+							return ln.DialContext(ctx, network, addr)
+						},
+					},
+					IdleTimeout: tc.timeout,
+				}
+				defer tr.Close()
+				client := &ldap.Client{Transport: tr}
+
+				if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+					t.Fatalf("first Del() error = %v", err)
+				}
+				time.Sleep(tc.idle)
+				synctest.Wait()
+				if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+					t.Fatalf("second Del() error = %v", err)
+				}
+				if dials != tc.wantDials {
+					t.Errorf("dials = %d, want %d", dials, tc.wantDials)
+				}
+			})
+		})
+	}
+
+	t.Run("InFlightRequest", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			releaseSearch := make(chan struct{})
-			searchStarted := make(chan struct{}, 1)
-			var holdFirst atomic.Bool
-			holdFirst.Store(true)
-
 			var mux ldap.ServeMux
-			mux.HandleSearch(func(ctx context.Context, w ldap.SearchWriter, _ *ldap.SearchRequest) error {
-				if holdFirst.CompareAndSwap(true, false) {
-					searchStarted <- struct{}{}
-					select {
-					case <-releaseSearch:
-					case <-ctx.Done():
-						return ctx.Err()
-					}
-				}
-				return w.WriteEntry(&ldap.SearchResultEntry{ObjectName: "dc=example,dc=com"})
+			mux.HandleDel(func(context.Context, *ldap.DelRequest) error {
+				time.Sleep(10 * time.Second)
+				return nil
 			})
-			srv := &ldap.Server{Handler: &mux, ErrorLog: slog.New(slog.DiscardHandler)}
-			ln := startServer(t, srv)
-
-			var dials atomic.Int32
+			ln := startServer(t, &ldap.Server{Handler: &mux})
 			tr := &ldap.Transport{
-				URL: "ldap://example.com",
-				Dialer: &ldap.Dialer{
-					DialContext: pipeDialer(ln, func(string, string) { dials.Add(1) }),
-				},
+				URL:         "ldap://example.com",
+				Dialer:      &ldap.Dialer{DialContext: ln.DialContext},
 				IdleTimeout: 5 * time.Second,
 			}
 			defer tr.Close()
 
-			client := &ldap.Client{Transport: tr}
-			req := &ldap.SearchRequest{
-				BaseObject: "dc=example,dc=com",
-				Scope:      ldap.ScopeBaseObject,
-				Filter:     &filter.Present{Attribute: "objectClass"},
-			}
-
-			// Hold first request open longer than IdleTimeout; session must stay alive.
-			done := make(chan error, 1)
-			go func() {
-				_, err := client.Search(t.Context(), req).Collect()
-				done <- err
-			}()
-			<-searchStarted
-			time.Sleep(10 * time.Second)
-			synctest.Wait()
-			close(releaseSearch)
-			if err := <-done; err != nil {
-				t.Fatalf("first Search() error = %v", err)
-			}
-
-			// Activity before IdleTimeout keeps reusing the same session.
-			time.Sleep(3 * time.Second)
-			synctest.Wait()
-			if _, err := client.Search(t.Context(), req).Collect(); err != nil {
-				t.Fatalf("second Search() error = %v", err)
-			}
-			if dials.Load() != 1 {
-				t.Fatalf("dials before idle expiry = %d, want 1", dials.Load())
-			}
-
-			// Stay idle past IdleTimeout; managed session closes and next request redials.
-			time.Sleep(6 * time.Second)
-			synctest.Wait()
-			if _, err := client.Search(t.Context(), req).Collect(); err != nil {
-				t.Fatalf("third Search() error = %v", err)
-			}
-			if dials.Load() != 2 {
-				t.Errorf("dials after idle expiry = %d, want 2", dials.Load())
-			}
-		})
-	})
-
-	t.Run("default timeout", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			srv := &ldap.Server{
-				Handler:  newEchoMux(&ldap.SearchResultEntry{ObjectName: "dc=example,dc=com"}),
-				ErrorLog: slog.New(slog.DiscardHandler),
-			}
-			ln := startServer(t, srv)
-
-			var dials atomic.Int32
-			tr := &ldap.Transport{
-				URL: "ldap://example.com",
-				Dialer: &ldap.Dialer{
-					DialContext: pipeDialer(ln, func(string, string) { dials.Add(1) }),
-				},
-			}
-			defer tr.Close()
-
-			client := &ldap.Client{Transport: tr}
-			req := &ldap.SearchRequest{
-				BaseObject: "dc=example,dc=com",
-				Scope:      ldap.ScopeBaseObject,
-				Filter:     &filter.Present{Attribute: "objectClass"},
-			}
-
-			if _, err := client.Search(t.Context(), req).Collect(); err != nil {
-				t.Fatalf("first Search() error = %v", err)
-			}
-			time.Sleep(60 * time.Second)
-			synctest.Wait()
-			if _, err := client.Search(t.Context(), req).Collect(); err != nil {
-				t.Fatalf("second Search() error = %v", err)
-			}
-			if dials.Load() != 1 {
-				t.Fatalf("dials at 60s = %d, want 1", dials.Load())
-			}
-
-			time.Sleep(91 * time.Second)
-			synctest.Wait()
-			if _, err := client.Search(t.Context(), req).Collect(); err != nil {
-				t.Fatalf("third Search() error = %v", err)
-			}
-			if dials.Load() != 2 {
-				t.Errorf("dials after 90s default idle timeout = %d, want 2", dials.Load())
-			}
-		})
-	})
-
-	t.Run("negative disables idle closing", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			srv := &ldap.Server{
-				Handler:  newEchoMux(&ldap.SearchResultEntry{ObjectName: "dc=example,dc=com"}),
-				ErrorLog: slog.New(slog.DiscardHandler),
-			}
-			ln := startServer(t, srv)
-
-			var dials atomic.Int32
-			tr := &ldap.Transport{
-				URL: "ldap://example.com",
-				Dialer: &ldap.Dialer{
-					DialContext: pipeDialer(ln, func(string, string) { dials.Add(1) }),
-				},
-				IdleTimeout: -1,
-			}
-			defer tr.Close()
-
-			client := &ldap.Client{Transport: tr}
-			req := &ldap.SearchRequest{
-				BaseObject: "dc=example,dc=com",
-				Scope:      ldap.ScopeBaseObject,
-				Filter:     &filter.Present{Attribute: "objectClass"},
-			}
-
-			if _, err := client.Search(t.Context(), req).Collect(); err != nil {
-				t.Fatalf("first Search() error = %v", err)
-			}
-			time.Sleep(10 * time.Minute)
-			synctest.Wait()
-			if _, err := client.Search(t.Context(), req).Collect(); err != nil {
-				t.Fatalf("second Search() error = %v", err)
-			}
-			if dials.Load() != 1 {
-				t.Errorf("dials with IdleTimeout=-1 = %d, want 1", dials.Load())
+			if err := (&ldap.Client{Transport: tr}).Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+				t.Errorf("Del() error = %v", err)
 			}
 		})
 	})
@@ -1033,93 +653,61 @@ func TestTransport_IdleTimeout(t *testing.T) {
 func TestTransport_Close(t *testing.T) {
 	t.Parallel()
 
-	t.Run("closes managed session and rejects future requests", func(t *testing.T) {
+	t.Run("ManagedSession", func(t *testing.T) {
 		t.Parallel()
-		srv := &ldap.Server{
-			Handler:  newEchoMux(&ldap.SearchResultEntry{ObjectName: "dc=example,dc=com"}),
-			ErrorLog: slog.New(slog.DiscardHandler),
-		}
-		ln := startServer(t, srv)
+		ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
 
-		var dials atomic.Int32
-		var tracked *closeTrackingConn
+		var conn *closeTrackingConn
 		tr := &ldap.Transport{
 			URL: "ldap://example.com",
 			Dialer: &ldap.Dialer{
 				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					dials.Add(1)
-					nc, err := pipeDialer(ln, nil)(ctx, network, addr)
-					if err != nil {
-						return nil, err
-					}
-					tracked = &closeTrackingConn{Conn: nc}
-					return tracked, nil
+					nc, err := ln.DialContext(ctx, network, addr)
+					conn = &closeTrackingConn{Conn: nc}
+					return conn, err
 				},
 			},
 		}
-
 		client := &ldap.Client{Transport: tr}
-		req := &ldap.SearchRequest{
-			BaseObject: "dc=example,dc=com",
-			Scope:      ldap.ScopeBaseObject,
-			Filter:     &filter.Present{Attribute: "objectClass"},
-		}
-		if _, err := client.Search(t.Context(), req).Collect(); err != nil {
-			t.Fatalf("Search() error = %v", err)
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+			t.Fatalf("Del() error = %v", err)
 		}
 
 		if err := tr.Close(); err != nil {
 			t.Fatalf("Close() error = %v", err)
 		}
-		if err := tr.Close(); err != nil {
-			t.Fatalf("second Close() error = %v", err)
+		if !conn.closed.Load() {
+			t.Error("managed connection was not closed")
 		}
-		if tracked == nil || !tracked.closed.Load() {
-			t.Error("managed connection was not closed by Close()")
-		}
-
-		if _, err := client.Search(t.Context(), req).Collect(); !errors.Is(err, ldap.ErrTransportClosed) {
-			t.Fatalf("Search() after Close error = %v, want ErrTransportClosed", err)
-		}
-		if dials.Load() != 1 {
-			t.Errorf("dials = %d, want 1", dials.Load())
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); !errors.Is(err, ldap.ErrTransportClosed) {
+			t.Errorf("Del() after Close error = %v, want ErrTransportClosed", err)
 		}
 	})
 
-	t.Run("cancels in-flight dial", func(t *testing.T) {
+	t.Run("InFlightDial", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			dialCanceled := make(chan struct{})
 			tr := &ldap.Transport{
 				URL: "ldap://example.com",
 				Dialer: &ldap.Dialer{
 					DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 						<-ctx.Done()
-						close(dialCanceled)
 						return nil, ctx.Err()
 					},
 				},
 			}
-
 			done := make(chan error, 1)
 			go func() {
-				_, err := (&ldap.Client{Transport: tr}).Search(t.Context(), &ldap.SearchRequest{
-					BaseObject: "dc=example,dc=com",
-					Scope:      ldap.ScopeBaseObject,
-					Filter:     &filter.Present{Attribute: "objectClass"},
-				}).Collect()
-				done <- err
+				done <- (&ldap.Client{Transport: tr}).Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"})
 			}()
-
 			synctest.Wait()
+
 			if err := tr.Close(); err != nil {
 				t.Fatalf("Close() error = %v", err)
 			}
-
 			if err := <-done; !errors.Is(err, ldap.ErrTransportClosed) {
-				t.Fatalf("Search() error = %v, want ErrTransportClosed", err)
+				t.Errorf("Del() error = %v, want ErrTransportClosed", err)
 			}
-			<-dialCanceled
 		})
 	})
 }

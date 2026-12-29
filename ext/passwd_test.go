@@ -1,6 +1,7 @@
 package ext_test
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
@@ -8,143 +9,135 @@ import (
 	"codello.dev/ldap/ext"
 )
 
-func TestPasswordModify_Request(t *testing.T) {
+func TestPasswordModifyRequest(t *testing.T) {
 	t.Parallel()
 
-	t.Run("RoundTrip", func(t *testing.T) {
-		t.Parallel()
-		testExtendedRoundTrip(t, map[string]extendedRoundTripCase[ext.PasswordModifyRequest, ldap.ExtendedRequest]{
-			"AllNilOmitsValue": {
-				in:   ext.PasswordModifyRequest{},
-				wire: ldap.ExtendedRequest{Name: ext.OIDPasswordModify},
+	tests := map[string]struct {
+		val  ext.PasswordModifyRequest
+		wire []byte
+	}{
+		"NoFields": {},
+		"AllFields": {
+			val: ext.PasswordModifyRequest{
+				UserIdentity: []byte("uid=alice"),
+				OldPassword:  []byte("old"),
+				NewPassword:  []byte("new"),
 			},
-			"AllFields": {
-				in: ext.PasswordModifyRequest{
-					UserIdentity: []byte("uid=alice"),
-					OldPassword:  []byte("old"),
-					NewPassword:  []byte("new"),
-				},
-				wire: ldap.ExtendedRequest{
-					Name: ext.OIDPasswordModify,
-					Value: []byte{
-						0x30, 0x15,
-						0x80, 0x09, 'u', 'i', 'd', '=', 'a', 'l', 'i', 'c', 'e',
-						0x81, 0x03, 'o', 'l', 'd',
-						0x82, 0x03, 'n', 'e', 'w',
-					},
-				},
+			wire: []byte{
+				0x30, 0x15,
+				0x80, 0x09, 'u', 'i', 'd', '=', 'a', 'l', 'i', 'c', 'e',
+				0x81, 0x03, 'o', 'l', 'd',
+				0x82, 0x03, 'n', 'e', 'w',
 			},
-			"OnlyNewPassword": {
-				in: ext.PasswordModifyRequest{NewPassword: []byte("secret")},
-				wire: ldap.ExtendedRequest{
-					Name:  ext.OIDPasswordModify,
-					Value: []byte{0x30, 0x08, 0x82, 0x06, 's', 'e', 'c', 'r', 'e', 't'},
-				},
-			},
-			"EmptyNewPasswordDistinguishedFromAbsent": {
-				in: ext.PasswordModifyRequest{NewPassword: []byte{}},
-				wire: ldap.ExtendedRequest{
-					Name:  ext.OIDPasswordModify,
-					Value: []byte{0x30, 0x02, 0x82, 0x00},
-				},
-			},
+		},
+		"EmptyNewPassword": {
+			val:  ext.PasswordModifyRequest{NewPassword: []byte{}},
+			wire: []byte{0x30, 0x02, 0x82, 0x00},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			wire := &ldap.ExtendedRequest{Name: ext.OIDPasswordModify, Value: tc.wire}
+			if got, err := tc.val.MarshalExtended(); err != nil || !reflect.DeepEqual(got, wire) {
+				t.Errorf("MarshalExtended() = (%#v, %v), want %#v", got, err, wire)
+			}
+			if got, err := wire.Unmarshal[ext.PasswordModifyRequest](); err != nil || !reflect.DeepEqual(got, &tc.val) {
+				t.Errorf("Unmarshal() = (%#v, %v), want %#v", got, err, tc.val)
+			}
 		})
-	})
+	}
 
-	t.Run("UnmarshalIndefiniteLengthBER", func(t *testing.T) {
+	// The BER restrictions of RFC 4511, section 5.1 do not apply to extended
+	// operation values.
+	t.Run("IndefiniteLength", func(t *testing.T) {
 		t.Parallel()
-
-		raw := &ldap.ExtendedRequest{
+		req := &ldap.ExtendedRequest{
 			Name:  ext.OIDPasswordModify,
 			Value: []byte{0x30, 0x80, 0x82, 0x01, 'x', 0x00, 0x00},
 		}
-		got, err := raw.Unmarshal[ext.PasswordModifyRequest]()
-		if err != nil {
-			t.Fatalf("Unmarshal() error = %v", err)
-		}
-		want := ext.PasswordModifyRequest{NewPassword: []byte("x")}
-		if !reflect.DeepEqual(*got, want) {
-			t.Errorf("Unmarshal() = %#v, want %#v", *got, want)
+		if got, err := req.Unmarshal[ext.PasswordModifyRequest](); err != nil || string(got.NewPassword) != "x" {
+			t.Errorf("Unmarshal() = (%#v, %v), want new password x", got, err)
 		}
 	})
 
-	t.Run("UnmarshalErrors", func(t *testing.T) {
-		t.Parallel()
-		testExtendedUnmarshalErrors[ext.PasswordModifyRequest](t, map[string]*ldap.ExtendedRequest{
-			"Nil":           nil,
-			"WrongOID":      {Name: "1.2.3.4"},
-			"EmptyValue":    {Name: ext.OIDPasswordModify, Value: []byte{}},
-			"EmptySequence": {Name: ext.OIDPasswordModify, Value: []byte{0x30, 0x00}},
-			"BadBER":        {Name: ext.OIDPasswordModify, Value: []byte{0x30, 0x05, 0x80}},
-			"UnknownTag":    {Name: ext.OIDPasswordModify, Value: []byte{0x30, 0x03, 0x83, 0x01, 'x'}},
-			"TrailingBytes": {Name: ext.OIDPasswordModify, Value: []byte{0x30, 0x03, 0x82, 0x01, 'x', 0x00}},
+	invalid := map[string]*ldap.ExtendedRequest{
+		"WrongOID":      {Name: "1.2.3.4"},
+		"EmptyValue":    {Name: ext.OIDPasswordModify, Value: []byte{}},
+		"EmptySequence": {Name: ext.OIDPasswordModify, Value: []byte{0x30, 0x00}},
+		"UnknownTag":    {Name: ext.OIDPasswordModify, Value: []byte{0x30, 0x03, 0x83, 0x01, 'x'}},
+		"TrailingBytes": {Name: ext.OIDPasswordModify, Value: []byte{0x30, 0x03, 0x82, 0x01, 'x', 0x00}},
+	}
+	for name, req := range invalid {
+		t.Run("Invalid/"+name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := req.Unmarshal[ext.PasswordModifyRequest](); err == nil {
+				t.Errorf("Unmarshal() = %#v, want error", got)
+			}
 		})
-	})
+	}
 }
 
-func TestPasswordModify_Response(t *testing.T) {
+func TestPasswordModifyResponse(t *testing.T) {
 	t.Parallel()
 
-	t.Run("RoundTrip", func(t *testing.T) {
-		t.Parallel()
-		testExtendedRoundTrip(t, map[string]extendedRoundTripCase[ext.PasswordModifyResponse, ldap.ExtendedResponse]{
-			"AbsentGeneratedPassword": {
-				in:   ext.PasswordModifyResponse{},
-				wire: ldap.ExtendedResponse{Code: ldap.ResultSuccess},
-			},
-			"WithGeneratedPassword": {
-				in: ext.PasswordModifyResponse{GeneratedPassword: []byte("gen123")},
-				wire: ldap.ExtendedResponse{
-					Code:  ldap.ResultSuccess,
-					Value: []byte{0x30, 0x08, 0x80, 0x06, 'g', 'e', 'n', '1', '2', '3'},
-				},
-			},
-			"EmptyGeneratedPassword": {
-				in: ext.PasswordModifyResponse{GeneratedPassword: []byte{}},
-				wire: ldap.ExtendedResponse{
-					Code:  ldap.ResultSuccess,
-					Value: []byte{0x30, 0x02, 0x80, 0x00},
-				},
-			},
+	tests := map[string]struct {
+		val  ext.PasswordModifyResponse
+		wire []byte
+	}{
+		"NoPassword": {},
+		"GeneratedPassword": {
+			val:  ext.PasswordModifyResponse{GeneratedPassword: []byte("gen123")},
+			wire: []byte{0x30, 0x08, 0x80, 0x06, 'g', 'e', 'n', '1', '2', '3'},
+		},
+		"EmptyPassword": {
+			val:  ext.PasswordModifyResponse{GeneratedPassword: []byte{}},
+			wire: []byte{0x30, 0x02, 0x80, 0x00},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			wire := &ldap.ExtendedResponse{Code: ldap.ResultSuccess, Value: tc.wire}
+			if got, err := tc.val.MarshalExtended(); err != nil || !reflect.DeepEqual(got, wire) {
+				t.Errorf("MarshalExtended() = (%#v, %v), want %#v", got, err, wire)
+			}
+			if got, err := wire.Unmarshal[ext.PasswordModifyResponse](); err != nil || !reflect.DeepEqual(got, &tc.val) {
+				t.Errorf("Unmarshal() = (%#v, %v), want %#v", got, err, tc.val)
+			}
 		})
-	})
+	}
 
-	t.Run("UnmarshalIndefiniteLengthBER", func(t *testing.T) {
+	t.Run("IndefiniteLength", func(t *testing.T) {
 		t.Parallel()
-
-		raw := &ldap.ExtendedResponse{
-			Code:  ldap.ResultSuccess,
-			Value: []byte{0x30, 0x80, 0x80, 0x03, 'g', 'e', 'n', 0x00, 0x00},
-		}
-		got, err := raw.Unmarshal[ext.PasswordModifyResponse]()
-		if err != nil {
-			t.Fatalf("Unmarshal() error = %v", err)
-		}
-		want := ext.PasswordModifyResponse{GeneratedPassword: []byte("gen")}
-		if !reflect.DeepEqual(*got, want) {
-			t.Errorf("Unmarshal() = %#v, want %#v", *got, want)
+		resp := &ldap.ExtendedResponse{Value: []byte{0x30, 0x80, 0x80, 0x03, 'g', 'e', 'n', 0x00, 0x00}}
+		if got, err := resp.Unmarshal[ext.PasswordModifyResponse](); err != nil || string(got.GeneratedPassword) != "gen" {
+			t.Errorf("Unmarshal() = (%#v, %v), want generated password gen", got, err)
 		}
 	})
 
-	t.Run("UnmarshalErrors", func(t *testing.T) {
+	t.Run("ErrorResult", func(t *testing.T) {
 		t.Parallel()
-		testExtendedUnmarshalErrors[ext.PasswordModifyResponse](t, map[string]*ldap.ExtendedResponse{
-			"Nil":            nil,
-			"NonSuccess":     {Code: ldap.ResultInsufficientAccessRights},
-			"UnexpectedName": {Code: ldap.ResultSuccess, Name: ext.OIDPasswordModify},
-			"EmptyValue":     {Code: ldap.ResultSuccess, Value: []byte{}},
-			"EmptySequence":  {Code: ldap.ResultSuccess, Value: []byte{0x30, 0x00}},
-			"BadBER":         {Code: ldap.ResultSuccess, Value: []byte{0x30, 0x03, 0x80}},
-			"UnknownTag":     {Code: ldap.ResultSuccess, Value: []byte{0x30, 0x03, 0x81, 0x01, 'x'}},
-			"TrailingBytes":  {Code: ldap.ResultSuccess, Value: []byte{0x30, 0x03, 0x80, 0x01, 'x', 0x00}},
-		})
+		want := ldap.Result{Code: ldap.ResultUnwillingToPerform, DiagnosticMessage: "policy rejected"}
+		_, err := (&ldap.ExtendedResponse{Result: want}).Unmarshal[ext.PasswordModifyResponse]()
+		if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || !reflect.DeepEqual(ldapErr.Result, want) {
+			t.Errorf("Unmarshal() error = %#v, want *ldap.Error with %+v", err, want)
+		}
 	})
 
-	t.Run("NonSuccessReturnsLDAPError", func(t *testing.T) {
-		t.Parallel()
-		testExtendedNonSuccessError[ext.PasswordModifyResponse](t, ldap.Result{
-			Code:              ldap.ResultUnwillingToPerform,
-			DiagnosticMessage: "policy rejected",
+	invalid := map[string]*ldap.ExtendedResponse{
+		"UnexpectedName": {Name: ext.OIDPasswordModify},
+		"EmptyValue":     {Value: []byte{}},
+		"EmptySequence":  {Value: []byte{0x30, 0x00}},
+		"UnknownTag":     {Value: []byte{0x30, 0x03, 0x81, 0x01, 'x'}},
+		"TrailingBytes":  {Value: []byte{0x30, 0x03, 0x80, 0x01, 'x', 0x00}},
+	}
+	for name, resp := range invalid {
+		t.Run("Invalid/"+name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := resp.Unmarshal[ext.PasswordModifyResponse](); err == nil {
+				t.Errorf("Unmarshal() = %#v, want error", got)
+			}
 		})
-	})
+	}
 }

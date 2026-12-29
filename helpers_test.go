@@ -2,14 +2,13 @@ package ldap_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -25,91 +24,31 @@ import (
 // discards writes. It intentionally does not implement io.ByteReader so
 // tlv.Decoder uses the same buffering path as a real net.Conn.
 type benchConn struct {
+	net.Conn
 	r bytes.Reader
 }
 
-func (c *benchConn) Read(p []byte) (int, error)     { return c.r.Read(p) }
-func (*benchConn) Write(p []byte) (int, error)      { return len(p), nil }
-func (*benchConn) Close() error                     { return nil }
-func (*benchConn) LocalAddr() net.Addr              { return pipeAddr("bench") }
-func (*benchConn) RemoteAddr() net.Addr             { return pipeAddr("bench") }
-func (*benchConn) SetDeadline(time.Time) error      { return nil }
-func (*benchConn) SetReadDeadline(time.Time) error  { return nil }
-func (*benchConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *benchConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (*benchConn) Write(p []byte) (int, error)  { return len(p), nil }
 
-type recordedResponse struct {
-	resp     ldap.Response
-	controls []ldap.Control
-}
-
+// fakeResponseWriter records the operations and controls of written responses.
+// If err is non-nil, WriteResponse returns err instead.
 type fakeResponseWriter struct {
-	mu      sync.Mutex
-	written []recordedResponse
+	written []ldap.Message
 	err     error
 }
 
 func (f *fakeResponseWriter) WriteResponse(resp ldap.Response, controls ...ldap.Control) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.err != nil {
 		return f.err
 	}
-	f.written = append(f.written, recordedResponse{resp: resp, controls: controls})
+	f.written = append(f.written, ldap.Message{Op: resp, Controls: controls})
 	return nil
 }
 
 func newTestLogger() (*slog.Logger, *bytes.Buffer) {
 	var buf bytes.Buffer
 	return slog.New(slog.NewTextHandler(&buf, nil)), &buf
-}
-
-type textValue interface {
-	fmt.Stringer
-	encoding.TextAppender
-	encoding.TextMarshaler
-}
-
-type textPtr[T any] interface {
-	*T
-	encoding.TextUnmarshaler
-}
-
-// testTextCodec verifies MarshalText, AppendText, and UnmarshalText round-trips
-// for values of type T.
-func testTextCodec[T textValue, P textPtr[T]](
-	t *testing.T,
-	cases map[string]T,
-	equal func(a, b T) bool,
-) {
-	t.Helper()
-	for name, want := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			data, err := want.MarshalText()
-			if err != nil {
-				t.Fatalf("MarshalText() error = %v", err)
-			}
-			if string(data) != want.String() {
-				t.Errorf("MarshalText() = %q, want %q", data, want.String())
-			}
-
-			appended, err := want.AppendText([]byte("pre:"))
-			if err != nil {
-				t.Fatalf("AppendText() error = %v", err)
-			}
-			if string(appended) != "pre:"+want.String() {
-				t.Errorf("AppendText() = %q, want %q", appended, "pre:"+want.String())
-			}
-
-			var got T
-			if err := P(&got).UnmarshalText(data); err != nil {
-				t.Fatalf("UnmarshalText(%q) error = %v", data, err)
-			}
-			if !equal(got, want) {
-				t.Errorf("UnmarshalText(%q) = %v, want %v", data, got, want)
-			}
-		})
-	}
 }
 
 func mustSelfSignedCert(t *testing.T) tls.Certificate {
@@ -165,18 +104,29 @@ func (l *pipeListener) Close() error {
 	return nil
 }
 
-func (l *pipeListener) Addr() net.Addr { return pipeAddr("pipe-listener") }
+func (*pipeListener) Addr() net.Addr { return &net.UnixAddr{Name: "pipe", Net: "unix"} }
 
-func (l *pipeListener) Dial() net.Conn {
+// DialContext implements [ldap.Dialer.DialContext]. It connects to l for all
+// addresses.
+func (l *pipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
 	client, server := net.Pipe()
 	select {
 	case l.conns <- server:
-		return client
+		return client, nil
 	case <-l.done:
-		_ = client.Close()
-		_ = server.Close()
-		return nil
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
+}
+
+func (l *pipeListener) dial(t *testing.T) net.Conn {
+	t.Helper()
+	nc, err := l.DialContext(t.Context(), "", "")
+	if err != nil {
+		t.Fatalf("pipeListener.DialContext() error = %v", err)
+	}
+	return nc
 }
 
 func (l *pipeListener) isClosed() bool {
@@ -187,11 +137,6 @@ func (l *pipeListener) isClosed() bool {
 		return false
 	}
 }
-
-type pipeAddr string
-
-func (a pipeAddr) Network() string { return "pipe" }
-func (a pipeAddr) String() string  { return string(a) }
 
 func serveBackground(t *testing.T, srv *ldap.Server, serve func()) {
 	t.Helper()
@@ -215,28 +160,19 @@ func startServer(t *testing.T, srv *ldap.Server) *pipeListener {
 
 func dialServer(t *testing.T, ln *pipeListener) *ldap.Conn {
 	t.Helper()
-	nc := ln.Dial()
-	if nc == nil {
-		t.Fatal("pipeListener.Dial() returned nil (listener closed)")
-	}
-	c := ldap.NewConn(nc)
+	c := ldap.NewConn(ln.dial(t))
 	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
 
 func dialTLSServer(t *testing.T, ln *pipeListener) *ldap.Conn {
 	t.Helper()
-	nc := ln.Dial()
-	if nc == nil {
-		t.Fatal("pipeListener.Dial() returned nil (listener closed)")
-	}
-	tc := tls.Client(nc, &tls.Config{InsecureSkipVerify: true})
-	if err := tc.HandshakeContext(t.Context()); err != nil {
-		_ = nc.Close()
-		t.Fatalf("client HandshakeContext() error = %v", err)
-	}
+	tc := tls.Client(ln.dial(t), &tls.Config{InsecureSkipVerify: true})
 	c := ldap.NewConn(tc)
 	t.Cleanup(func() { _ = c.Close() })
+	if err := tc.HandshakeContext(t.Context()); err != nil {
+		t.Fatalf("client HandshakeContext() error = %v", err)
+	}
 	return c
 }
 
@@ -297,7 +233,7 @@ func assertPanics(t *testing.T, fn func()) {
 	t.Helper()
 	defer func() {
 		if recover() == nil {
-			t.Fatal("expected panic, got none")
+			t.Error("expected panic, got none")
 		}
 	}()
 	fn()

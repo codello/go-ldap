@@ -1,6 +1,7 @@
 package control_test
 
 import (
+	"reflect"
 	"testing"
 
 	"codello.dev/ldap"
@@ -10,26 +11,29 @@ import (
 func TestManageDsaIT(t *testing.T) {
 	t.Parallel()
 
-	t.Run("RoundTrip", func(t *testing.T) {
-		t.Parallel()
-		testControlRoundTrip(t, map[string]controlRoundTripCase[control.ManageDsaIT]{
-			"NonCritical": {
-				in:   control.ManageDsaIT{Critical: false},
-				wire: ldap.Control{Type: control.OIDManageDsaIT},
-			},
-			"Critical": {
-				in:   control.ManageDsaIT{Critical: true},
-				wire: ldap.Control{Type: control.OIDManageDsaIT, Critical: true},
-			},
-		}, nil)
-	})
+	for _, critical := range []bool{false, true} {
+		val := control.ManageDsaIT{Critical: critical}
+		wire := ldap.Control{Type: control.OIDManageDsaIT, Critical: critical}
 
-	t.Run("UnmarshalErrors", func(t *testing.T) {
-		t.Parallel()
-		testControlUnmarshalErrors[control.ManageDsaIT](t, map[string]ldap.Control{
-			"WrongOID":             {Type: "1.2.3.4"},
-			"EmptyValuePresent":    {Type: control.OIDManageDsaIT, Value: []byte{}},
-			"NonEmptyValuePresent": {Type: control.OIDManageDsaIT, Value: []byte("x")},
+		if got, err := val.MarshalControl(); err != nil || !reflect.DeepEqual(got, wire) {
+			t.Errorf("%+v.MarshalControl() = (%#v, %v), want %#v", val, got, err, wire)
+		}
+		if got, err := wire.Unmarshal[control.ManageDsaIT](); err != nil || got != val {
+			t.Errorf("%+v.Unmarshal() = (%+v, %v), want %+v", wire, got, err, val)
+		}
+	}
+
+	invalid := map[string]ldap.Control{
+		"WrongOID":      {Type: "1.2.3.4"},
+		"EmptyValue":    {Type: control.OIDManageDsaIT, Value: []byte{}},
+		"NonEmptyValue": {Type: control.OIDManageDsaIT, Value: []byte("x")},
+	}
+	for name, ctrl := range invalid {
+		t.Run("Invalid/"+name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := ctrl.Unmarshal[control.ManageDsaIT](); err == nil {
+				t.Errorf("Unmarshal() = %+v, want error", got)
+			}
 		})
-	})
+	}
 }

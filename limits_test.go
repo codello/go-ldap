@@ -63,7 +63,7 @@ func TestLimits_ZeroSelectsDefault(t *testing.T) {
 			SessionLimits: func(*ldap.Session) ldap.Limits { return ldap.Limits{} },
 		}
 		ln := startServer(t, srv)
-		raw := ln.Dial()
+		raw := ln.dial(t)
 		defer raw.Close()
 
 		go func() { _, _ = raw.Write([]byte{0x30, 0x0c, 0x02, 0x01}) }()
@@ -273,7 +273,7 @@ func TestLimits_ReadTimeout(t *testing.T) {
 				},
 			}
 			ln := startServer(t, srv)
-			raw := ln.Dial()
+			raw := ln.dial(t)
 			defer raw.Close()
 
 			// Send only the first few bytes of a message, then stall.
@@ -297,7 +297,7 @@ func TestLimits_ReadTimeout(t *testing.T) {
 				}),
 			}
 			ln := startServer(t, srv)
-			raw := ln.Dial()
+			raw := ln.dial(t)
 			defer raw.Close()
 
 			// DelRequest{Entry: "cn=a"} with ID 4.

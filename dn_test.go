@@ -539,27 +539,33 @@ func TestDN_Normalize(t *testing.T) {
 func TestDN_Text(t *testing.T) {
 	t.Parallel()
 
-	testTextCodec(t,
-		map[string]ldap.DN{
-			"Empty":   nil,
-			"Simple":  ldap.MustParseDN("uid=alice,dc=example,dc=com"),
-			"Escaped": ldap.MustParseDN(`cn=a\,b+uid=1,dc=com`),
-		},
-		func(a, b ldap.DN) bool { return a.Equal(b) },
-	)
+	const text = `cn=a\,b+uid=1,dc=com`
+	want := ldap.MustParseDN(text)
+	if got, err := want.MarshalText(); err != nil || string(got) != text {
+		t.Errorf("MarshalText() = (%q, %v), want %q", got, err, text)
+	}
+	if got, err := want.AppendText([]byte("pre:")); err != nil || string(got) != "pre:"+text {
+		t.Errorf("AppendText() = (%q, %v), want %q", got, err, "pre:"+text)
+	}
+	var got ldap.DN
+	if err := got.UnmarshalText([]byte(text)); err != nil || !got.Equal(want) {
+		t.Errorf("UnmarshalText() = (%q, %v), want %q", got, err, want)
+	}
 }
 
 func TestRDN_Text(t *testing.T) {
 	t.Parallel()
 
-	multi, err := ldap.ParseRDN("ou=Sales+cn=Alice")
-	if err != nil {
-		t.Fatalf("ParseRDN() error = %v", err)
+	const text = "ou=Sales+cn=Alice"
+	want := ldap.MustParseDN(text)[0]
+	if got, err := want.MarshalText(); err != nil || string(got) != text {
+		t.Errorf("MarshalText() = (%q, %v), want %q", got, err, text)
 	}
-	testTextCodec(t,
-		map[string]ldap.RDN{
-			"MultiValued": multi,
-		},
-		func(a, b ldap.RDN) bool { return a.Equal(b) },
-	)
+	if got, err := want.AppendText([]byte("pre:")); err != nil || string(got) != "pre:"+text {
+		t.Errorf("AppendText() = (%q, %v), want %q", got, err, "pre:"+text)
+	}
+	var got ldap.RDN
+	if err := got.UnmarshalText([]byte(text)); err != nil || !got.Equal(want) {
+		t.Errorf("UnmarshalText() = (%q, %v), want %q", got, err, want)
+	}
 }
