@@ -220,6 +220,9 @@ type ExtendedMarshaler[T any] interface {
 
 // ExtendedUnmarshaler is implemented by pointers to typed extended operation
 // messages that decode from an [*ExtendedRequest] or [*ExtendedResponse].
+//
+// Implementations for [*ExtendedResponse] should check the result code and
+// return an [*Error] when the response reports an LDAP error.
 type ExtendedUnmarshaler[T any] interface {
 	UnmarshalExtended(v *T) error
 }

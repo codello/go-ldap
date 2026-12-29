@@ -575,9 +575,7 @@ func (r *sessionRequest) WriteResponse(resp Response, controls ...Control) error
 		s.mu.Unlock()
 		return err
 	}
-	switch resp.(type) {
-	case *SearchResultEntry, *SearchResultReference, *IntermediateResponse:
-	default:
+	if isFinalResponse(resp) {
 		r.state = sessionReqResponded
 		if s.inflight[r.id] == r {
 			delete(s.inflight, r.id)

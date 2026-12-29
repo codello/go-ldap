@@ -407,3 +407,14 @@ func (*ModifyDNResponse) isResponse()      {}
 func (*CompareResponse) isResponse()       {}
 func (*ExtendedResponse) isResponse()      {}
 func (*IntermediateResponse) isResponse()  {}
+
+// isFinalResponse reports whether op terminates the operation for its message
+// ID.
+func isFinalResponse(op Operation) bool {
+	switch op.(type) {
+	case *SearchResultEntry, *SearchResultReference, *IntermediateResponse:
+		return false
+	default:
+		return true
+	}
+}
