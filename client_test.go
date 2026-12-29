@@ -493,6 +493,7 @@ func TestTransport_RejectedRequests(t *testing.T) {
 		"Unbind":   &ldap.UnbindRequest{},
 		"Abandon":  &ldap.AbandonRequest{MessageID: 1},
 		"StartTLS": &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
+		"Cancel":   &ldap.ExtendedRequest{Name: ldap.OIDCancel},
 	}
 	for name, req := range tests {
 		t.Run(name, func(t *testing.T) {

@@ -15,12 +15,13 @@ The client and server APIs follow the patterns of `net/http`.
 - `codello.dev/ldap` — wire types and `Conn`, `Client`/`Transport`, `Server`/`ServeMux`, StartTLS, Root DSE ([RFC 4512]), Distinguished Names ([RFC 4514]), and authorization identities ([RFC 4513]).
 - `codello.dev/ldap/filter` — search filter types and string parsing/formatting ([RFC 4515]).
 - `codello.dev/ldap/control` — Paged Results ([RFC 2696]), ManageDsaIT ([RFC 3296]), Subentries ([RFC 3672]), and Proxied Authorization v2 ([RFC 4370]).
-- `codello.dev/ldap/ext` — Password Modify ([RFC 3062]) and Who Am I ([RFC 4532]).
+- `codello.dev/ldap/ext` — Password Modify ([RFC 3062]), Cancel ([RFC 3909]), and Who Am I ([RFC 4532]).
 
 [RFC 2696]: https://www.rfc-editor.org/rfc/rfc2696
 [RFC 3062]: https://www.rfc-editor.org/rfc/rfc3062
 [RFC 3296]: https://www.rfc-editor.org/rfc/rfc3296
 [RFC 3672]: https://www.rfc-editor.org/rfc/rfc3672
+[RFC 3909]: https://www.rfc-editor.org/rfc/rfc3909
 [RFC 4370]: https://www.rfc-editor.org/rfc/rfc4370
 [RFC 4512]: https://www.rfc-editor.org/rfc/rfc4512
 [RFC 4513]: https://www.rfc-editor.org/rfc/rfc4513

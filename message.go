@@ -32,7 +32,7 @@ type Request interface {
 // Response is an LDAP [Operation] sent by a server to a client.
 type Response interface {
 	Operation
-	isResponse()
+	finalResponse() (ResultCode, bool)
 }
 
 // BindRequest initiates authentication on an LDAP session (RFC 4511,
@@ -411,25 +411,74 @@ func (*CompareRequest) isRequest()  {}
 func (*AbandonRequest) isRequest()  {}
 func (*ExtendedRequest) isRequest() {}
 
-func (*BindResponse) isResponse()          {}
-func (*SearchResultEntry) isResponse()     {}
-func (*SearchResultDone) isResponse()      {}
-func (*SearchResultReference) isResponse() {}
-func (*ModifyResponse) isResponse()        {}
-func (*AddResponse) isResponse()           {}
-func (*DelResponse) isResponse()           {}
-func (*ModifyDNResponse) isResponse()      {}
-func (*CompareResponse) isResponse()       {}
-func (*ExtendedResponse) isResponse()      {}
-func (*IntermediateResponse) isResponse()  {}
-
-// isFinalResponse reports whether op terminates the operation for its message
-// ID.
-func isFinalResponse(op Operation) bool {
-	switch op.(type) {
-	case *SearchResultEntry, *SearchResultReference, *IntermediateResponse:
-		return false
-	default:
-		return true
+func (r *BindResponse) finalResponse() (ResultCode, bool) {
+	if r == nil {
+		return 0, false
 	}
+	return r.Code, true
+}
+
+func (*SearchResultEntry) finalResponse() (ResultCode, bool) { return 0, false }
+
+func (r *SearchResultDone) finalResponse() (ResultCode, bool) {
+	if r == nil {
+		return 0, false
+	}
+	return r.Code, true
+}
+
+func (*SearchResultReference) finalResponse() (ResultCode, bool) { return 0, false }
+
+func (r *ModifyResponse) finalResponse() (ResultCode, bool) {
+	if r == nil {
+		return 0, false
+	}
+	return r.Code, true
+}
+
+func (r *AddResponse) finalResponse() (ResultCode, bool) {
+	if r == nil {
+		return 0, false
+	}
+	return r.Code, true
+}
+
+func (r *DelResponse) finalResponse() (ResultCode, bool) {
+	if r == nil {
+		return 0, false
+	}
+	return r.Code, true
+}
+
+func (r *ModifyDNResponse) finalResponse() (ResultCode, bool) {
+	if r == nil {
+		return 0, false
+	}
+	return r.Code, true
+}
+
+func (r *CompareResponse) finalResponse() (ResultCode, bool) {
+	if r == nil {
+		return 0, false
+	}
+	return r.Code, true
+}
+
+func (r *ExtendedResponse) finalResponse() (ResultCode, bool) {
+	if r == nil {
+		return 0, false
+	}
+	return r.Code, true
+}
+
+func (*IntermediateResponse) finalResponse() (ResultCode, bool) { return 0, false }
+
+// isFinalResponse reports whether op is a final [Response] that terminates the
+// operation for its message ID.
+func isFinalResponse(op Operation) bool {
+	if r, ok := op.(Response); ok {
+		_, final := r.finalResponse()
+		return final
+	}
+	return false
 }

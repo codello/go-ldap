@@ -39,7 +39,7 @@ type OID string
 // URI is a Uniform Resource Identifier string (RFC 4511, section 4.1.10).
 type URI string
 
-// Well-known LDAP extended operation and notification OIDs defined in RFC 4511.
+// Well-known LDAP extended operation and notification OIDs.
 const (
 	// OIDNoticeOfDisconnection is the OID of the Notice of Disconnection
 	// unsolicited notification (RFC 4511, section 4.4.1).
@@ -48,6 +48,9 @@ const (
 	// OIDStartTLS is the OID of the StartTLS extended operation (RFC 4511,
 	// section 4.14).
 	OIDStartTLS OID = "1.3.6.1.4.1.1466.20037"
+
+	// OIDCancel is the OID of the Cancel extended operation (RFC 3909).
+	OIDCancel OID = "1.3.6.1.1.8"
 )
 
 // IsValid reports whether o matches the numericoid syntax of RFC 4512,

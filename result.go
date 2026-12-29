@@ -39,8 +39,9 @@ func (e *Error) Error() string {
 	return "ldap: " + e.Code.String() + " (" + code + ")"
 }
 
-// Result codes defined in RFC 4511, Appendix B.
+// Commonly used result codes from the LDAP RFCs.
 const (
+	// RFC 4511, Appendix B
 	ResultSuccess                      ResultCode = 0
 	ResultOperationsError              ResultCode = 1
 	ResultProtocolError                ResultCode = 2
@@ -80,6 +81,12 @@ const (
 	ResultObjectClassModsProhibited    ResultCode = 69
 	ResultAffectsMultipleDSAs          ResultCode = 71
 	ResultOther                        ResultCode = 80
+
+	// RFC 3909, section 2.3
+	ResultCanceled        ResultCode = 118
+	ResultNoSuchOperation ResultCode = 119
+	ResultTooLate         ResultCode = 120
+	ResultCannotCancel    ResultCode = 121
 )
 
 var resultCodeNames = [...]string{
@@ -122,9 +129,13 @@ var resultCodeNames = [...]string{
 	ResultObjectClassModsProhibited:    "objectClassModsProhibited",
 	ResultAffectsMultipleDSAs:          "affectsMultipleDSAs",
 	ResultOther:                        "other",
+	ResultCanceled:                     "canceled",
+	ResultNoSuchOperation:              "noSuchOperation",
+	ResultTooLate:                      "tooLate",
+	ResultCannotCancel:                 "cannotCancel",
 }
 
-// String returns the RFC 4511 identifier of c, or "ResultCode(n)" for unknown
+// String returns the standard LDAP name of c, or "ResultCode(n)" for unknown
 // codes.
 func (c ResultCode) String() string {
 	if c >= 0 && int(c) < len(resultCodeNames) {

@@ -245,6 +245,138 @@ func TestServeMux_Errors(t *testing.T) {
 		})
 	})
 
+	t.Run("Canceled", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("DirectErrRequestCanceled", func(t *testing.T) {
+			t.Parallel()
+
+			var mux ldap.ServeMux
+			mux.HandleAdd(func(_ context.Context, _ *ldap.AddRequest) error {
+				return ldap.ErrRequestCanceled
+			})
+
+			w := &fakeResponseWriter{}
+			mux.ServeLDAP(t.Context(), w, ldap.Message{ID: 1, Op: &ldap.AddRequest{Entry: "cn=x"}})
+			want := []ldap.Message{{Op: &ldap.AddResponse{Code: ldap.ResultCanceled}}}
+			if !reflect.DeepEqual(w.written, want) {
+				t.Fatalf("responses = %#v, want %#v", w.written, want)
+			}
+		})
+
+		t.Run("CanceledCtxErr", func(t *testing.T) {
+			t.Parallel()
+
+			logger, logBuf := newTestLogger()
+			started := make(chan struct{})
+			var mux ldap.ServeMux
+			mux.HandleSearch(func(ctx context.Context, _ ldap.SearchWriter, _ *ldap.SearchRequest) error {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			mux.HandleExtended(ldap.OIDCancel, func(ctx context.Context, _ *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
+				return nil, ldap.SessionFromContext(ctx).Cancel(ctx, 1)
+			})
+
+			srv := &ldap.Server{Handler: &mux, ErrorLog: logger}
+			c := dialServer(t, startServer(t, srv))
+
+			mustWrite(t, c, ldap.Message{
+				ID: 1,
+				Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}},
+			})
+			<-started
+			mustWrite(t, c, ldap.Message{
+				ID: 2,
+				Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel},
+			})
+
+			got := map[ldap.MessageID]ldap.Operation{}
+			for range 2 {
+				msg := mustRead(t, c)
+				got[msg.ID] = msg.Op
+			}
+			if done, ok := got[1].(*ldap.SearchResultDone); !ok || done.Code != ldap.ResultCanceled {
+				t.Errorf("msg 1 response = %#v, want SearchResultDone(canceled)", got[1])
+			}
+			if extResp, ok := got[2].(*ldap.ExtendedResponse); !ok || extResp.Code != ldap.ResultSuccess {
+				t.Errorf("msg 2 response = %#v, want ExtendedResponse(success)", got[2])
+			}
+			if logBuf.Len() != 0 {
+				t.Errorf("ErrorLog = %q, want empty", logBuf.String())
+			}
+		})
+
+		t.Run("ExplicitErrorPreserved", func(t *testing.T) {
+			t.Parallel()
+
+			started := make(chan struct{})
+			var mux ldap.ServeMux
+			mux.HandleDel(func(ctx context.Context, _ *ldap.DelRequest) error {
+				close(started)
+				<-ctx.Done()
+				return ldap.Errorf(ldap.ResultNoSuchObject, "gone")
+			})
+			mux.HandleExtended(ldap.OIDCancel, func(ctx context.Context, _ *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
+				return nil, ldap.SessionFromContext(ctx).Cancel(ctx, 1)
+			})
+
+			c := dialServer(t, startServer(t, &ldap.Server{Handler: &mux}))
+			mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}})
+			<-started
+			mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+
+			got := map[ldap.MessageID]ldap.Operation{}
+			for range 2 {
+				msg := mustRead(t, c)
+				got[msg.ID] = msg.Op
+			}
+			if dr, ok := got[1].(*ldap.DelResponse); !ok || dr.Code != ldap.ResultNoSuchObject {
+				t.Errorf("msg 1 response = %#v, want DelResponse(noSuchObject)", got[1])
+			}
+			if er, ok := got[2].(*ldap.ExtendedResponse); !ok || er.Code != ldap.ResultTooLate {
+				t.Errorf("msg 2 response = %#v, want ExtendedResponse(tooLate)", got[2])
+			}
+		})
+
+		t.Run("UnrelatedErrorNotSwallowed", func(t *testing.T) {
+			t.Parallel()
+
+			logger, logBuf := newTestLogger()
+			started := make(chan struct{})
+			var mux ldap.ServeMux
+			mux.HandleDel(func(ctx context.Context, _ *ldap.DelRequest) error {
+				close(started)
+				<-ctx.Done()
+				return errors.New("disk full")
+			})
+			mux.HandleExtended(ldap.OIDCancel, func(ctx context.Context, _ *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
+				return nil, ldap.SessionFromContext(ctx).Cancel(ctx, 1)
+			})
+
+			c := dialServer(t, startServer(t, &ldap.Server{Handler: &mux, ErrorLog: logger}))
+			mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}})
+			<-started
+			mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+
+			got := map[ldap.MessageID]ldap.Operation{}
+			for range 2 {
+				msg := mustRead(t, c)
+				got[msg.ID] = msg.Op
+			}
+			if dr, ok := got[1].(*ldap.DelResponse); !ok || dr.Code != ldap.ResultOther {
+				t.Errorf("msg 1 response = %#v, want DelResponse(other)", got[1])
+			}
+			if er, ok := got[2].(*ldap.ExtendedResponse); !ok || er.Code != ldap.ResultTooLate {
+				t.Errorf("msg 2 response = %#v, want ExtendedResponse(tooLate)", got[2])
+			}
+			if !strings.Contains(logBuf.String(), "disk full") {
+				t.Errorf("ErrorLog = %q, want disk full logged", logBuf.String())
+			}
+		})
+	})
+
 	t.Run("EncodeErrorLoggedAndFallbackSent", func(t *testing.T) {
 		t.Parallel()
 

@@ -1,6 +1,7 @@
 package ldap
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -66,27 +67,33 @@ func (c *muxContext) writeResponse(msg Message, resp Response) {
 }
 
 // writeResult converts err into an LDAP [Result] and writes the matching
-// response for msg.Op. Queued response controls are included on success and
-// [*Error] results, and omitted on internal errors.
+// response for msg.Op. Queued response controls are included on success,
+// [*Error], and canceled results, and omitted on internal errors.
 func (c *muxContext) writeResult(msg Message, err error) {
 	res := Result{Code: ResultSuccess}
 	if ldapErr, ok := errors.AsType[*Error](err); ok {
 		res = ldapErr.Result
 	} else if err != nil {
-		cause := context.Cause(c)
-		if errors.Is(err, ErrRequestAbandoned) || errors.Is(err, ErrSessionClosed) ||
-			errors.Is(cause, ErrRequestAbandoned) || errors.Is(cause, ErrSessionClosed) {
+		cause := err
+		if errors.Is(err, context.Canceled) { // handler returned ctx.Err()
+			cause = cmp.Or(context.Cause(c), err)
+		}
+		switch {
+		case errors.Is(cause, ErrRequestAbandoned), errors.Is(cause, ErrSessionClosed):
+			return
+		case errors.Is(cause, ErrRequestCanceled):
+			res = Result{Code: ResultCanceled}
+		default:
+			c.logger().ErrorContext(c, "ldap: handler error",
+				"messageID", msg.ID,
+				"err", err,
+			)
+			_ = WriteResult(c.w, msg.Op, Result{
+				Code:              ResultOther,
+				DiagnosticMessage: "internal error",
+			})
 			return
 		}
-		c.logger().ErrorContext(c, "ldap: handler error",
-			"messageID", msg.ID,
-			"err", err,
-		)
-		_ = WriteResult(c.w, msg.Op, Result{
-			Code:              ResultOther,
-			DiagnosticMessage: "internal error",
-		})
-		return
 	}
 	c.handleWriteError(msg, WriteResult(c.w, msg.Op, res, c.responseControls()...))
 }
@@ -225,11 +232,16 @@ func newMuxHandler(fn func(*muxContext, Message), opts ...HandleOption) muxHandl
 // criticality on [UnbindRequest] is ignored per RFC 4511, section 4.1.11.
 //
 // For handlers that return an error, a non-nil [*Error] is sent using its
-// [Result]. [ErrRequestAbandoned] and [ErrSessionClosed] are ignored. Other
-// errors are logged to [Server.ErrorLog] (or [slog.Default]) and sent as
-// [ResultOther] with a generic diagnostic message. If encoding a final response
-// fails with an [*EncodeError], the error is logged and [ResultOther] is sent
-// instead.
+// [Result]. [ErrRequestAbandoned] and [ErrSessionClosed] are ignored.
+// [ErrRequestCanceled] is sent as [ResultCanceled]. Other errors are logged to
+// [Server.ErrorLog] (or [slog.Default]) and sent as [ResultOther] with a
+// generic diagnostic message.
+//
+// RFC 4511 requires updates to directory data to be atomic. For handlers this
+// means that mutating sections should be guarded using [context.WithoutCancel]
+// to prevent premature cancellation. Returning [ResultCanceled] signals that
+// the operation was successfully cancelled without any observable changes to
+// directory data.
 //
 // ServeMux is safe for concurrent use.
 type ServeMux struct {

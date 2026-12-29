@@ -423,7 +423,7 @@ type Transport struct {
 
 // RoundTrip implements [RoundTripper].
 //
-// [*BindRequest], [*UnbindRequest], [*AbandonRequest], and StartTLS
+// [*BindRequest], [*UnbindRequest], [*AbandonRequest], StartTLS, and Cancel
 // [*ExtendedRequest] are rejected because they target or mutate a specific
 // session. Use [Transport.OnConnect] to initialize sessions instead.
 func (t *Transport) RoundTrip(ctx context.Context, req Request, controls ...Control) iter.Seq2[Message, error] {
@@ -443,8 +443,12 @@ func (t *Transport) RoundTrip(ctx context.Context, req Request, controls ...Cont
 			yield(Message{}, errors.New("ldap: AbandonRequest is not supported on Transport; cancel ctx or stop iterating"))
 			return
 		case *ExtendedRequest:
-			if op.Name == OIDStartTLS {
+			switch op.Name {
+			case OIDStartTLS:
 				yield(Message{}, errors.New("ldap: StartTLS is not supported on Transport; use Dialer.StartTLS"))
+				return
+			case OIDCancel:
+				yield(Message{}, errors.New("ldap: Cancel is not supported on Transport; cancel ctx or stop iterating"))
 				return
 			}
 		}

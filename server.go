@@ -26,6 +26,13 @@ var (
 	// contexts when the request has been abandoned.
 	ErrRequestAbandoned = errors.New("ldap: request abandoned")
 
+	// ErrRequestCanceled is used as the request context cancellation cause when
+	// cancellation is requested via [Session.Cancel].
+	//
+	// Note that RFC 3909 requires that a successful cancellation does not leave
+	// any observable changes to directory data.
+	ErrRequestCanceled = errors.New("ldap: request canceled")
+
 	// ErrSessionClosed is returned by session and response operations after the
 	// session has closed.
 	ErrSessionClosed = errors.New("ldap: session closed")
@@ -34,9 +41,19 @@ var (
 // Handler responds to an LDAP [Message].
 //
 // ServeLDAP receives a ctx for the current request. It carries the [*Session]
-// and [*Server] (see [SessionFromContext] and [ServerFromContext]). The ctx is
-// canceled when the handler returns, when the request is abandoned or when the
-// session closes.
+// and [*Server] (see [SessionFromContext] and [ServerFromContext]). The ctx
+// indicates the lifetime of the request. It is canceled when one of the
+// following occurs:
+//
+//   - The request is abandoned via [Session.Abandon].
+//   - The request is canceled via [Session.Cancel].
+//   - The session closes.
+//   - The handler returns.
+//
+// When ctx is canceled with [ErrRequestCanceled], the handler must still write
+// a final response: write [ResultCanceled] only if the operation was canceled
+// without taking effect, or write the normal final response if it cannot be
+// canceled or has already taken effect.
 //
 // Requests run concurrently in separate goroutines, unless indicated otherwise
 // by [Server.Synchronous]. A panic in ServeLDAP is recovered, logged to
@@ -610,6 +627,7 @@ type sessionRequestState uint8
 
 const (
 	sessionReqActive sessionRequestState = iota
+	sessionReqCanceling
 	sessionReqAbandoned
 	sessionReqResponded
 	sessionReqFinished
@@ -618,7 +636,7 @@ const (
 // checkWritable returns an error if s can no longer accept responses.
 func (s sessionRequestState) checkWritable() error {
 	switch s {
-	case sessionReqActive:
+	case sessionReqActive, sessionReqCanceling:
 		return nil
 	case sessionReqAbandoned:
 		return ErrRequestAbandoned
@@ -630,10 +648,24 @@ func (s sessionRequestState) checkWritable() error {
 // sessionRequest tracks the lifecycle of a single dispatched request and
 // implements [ResponseWriter] for it.
 type sessionRequest struct {
-	sess   *Session
-	id     MessageID
-	cancel context.CancelCauseFunc
-	state  sessionRequestState // guarded by sess.mu
+	sess      *Session
+	id        MessageID
+	cancelCtx context.CancelCauseFunc
+
+	// Guarded by sess.mu.
+	state      sessionRequestState
+	cancelable bool          // is this request cancelable (RFC 3909)
+	canceled   bool          // a final response with ResultCanceled was written
+	done       chan struct{} // closed once on final write, abandon, or finish
+}
+
+// signalDoneLocked closes r.done if a [Session.Cancel] waiter is attached.
+// Callers must hold r.sess.mu.
+func (r *sessionRequest) signalDoneLocked() {
+	if r.done != nil {
+		close(r.done)
+		r.done = nil
+	}
 }
 
 // WriteResponse implements [ResponseWriter].
@@ -646,13 +678,17 @@ func (r *sessionRequest) WriteResponse(resp Response, controls ...Control) error
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	code, final := resp.finalResponse()
+
+	var prevState sessionRequestState
 	var wasInFlight bool
 	s.mu.Lock()
 	if err := r.state.checkWritable(); err != nil {
 		s.mu.Unlock()
 		return err
 	}
-	if isFinalResponse(resp) {
+	if final {
+		prevState = r.state
 		r.state = sessionReqResponded
 		if s.inflight[r.id] == r {
 			delete(s.inflight, r.id)
@@ -666,15 +702,27 @@ func (r *sessionRequest) WriteResponse(resp Response, controls ...Control) error
 		Op:       resp,
 		Controls: controls,
 	})
-	if _, ok := errors.AsType[*EncodeError](err); ok {
-		s.mu.Lock()
-		if r.state == sessionReqResponded {
-			r.state = sessionReqActive
-			if wasInFlight && s.inflight[r.id] == nil {
-				s.inflight[r.id] = r
-			}
+	if !final {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := errors.AsType[*EncodeError](err); !ok {
+		// transport error, consider the request finished
+		if err == nil {
+			r.canceled = code == ResultCanceled
 		}
-		s.mu.Unlock()
+		r.signalDoneLocked()
+		return err
+	}
+	// encode errror, no bytes were written so we roll back the request state
+	if r.state == sessionReqResponded {
+		r.state = prevState
+		if wasInFlight && s.inflight[r.id] == nil {
+			s.inflight[r.id] = r
+		}
 	}
 	return err
 }
@@ -857,8 +905,13 @@ func (s *Session) serve() {
 			return
 		}
 
+		cancelable := !synchronous
+		if ext, ok := msg.Op.(*ExtendedRequest); ok && ext.Name == OIDCancel {
+			cancelable = false
+		}
+
 		reqCtx, reqCancel := context.WithCancelCause(ctx)
-		req := &sessionRequest{sess: s, id: msg.ID, cancel: reqCancel}
+		req := &sessionRequest{sess: s, id: msg.ID, cancelCtx: reqCancel, cancelable: cancelable}
 		if synchronous {
 			s.phase = phaseSync
 			s.mu.Unlock()
@@ -979,7 +1032,7 @@ func (s *Session) invokeHandler(ctx context.Context, req *sessionRequest, msg Me
 			)
 			_ = s.Close()
 		}
-		req.cancel(nil)
+		req.cancelCtx(nil)
 	}()
 
 	h := s.server.Handler
@@ -1001,6 +1054,7 @@ func (s *Session) finishHandler(req *sessionRequest) {
 	if s.inflight[req.id] == req {
 		delete(s.inflight, req.id)
 	}
+	req.signalDoneLocked()
 	idle := s.handlers.done() && s.state == sessionOpen && s.phase == phaseWaiting
 	s.mu.Unlock()
 
@@ -1108,15 +1162,16 @@ func (s *Session) InFlight() int {
 
 // Abandon cancels the context of the asynchronous in-flight request with
 // messageID and prevents it from writing further responses. If no matching
-// request is in progress, Abandon does nothing. Synchronous requests cannot be
-// abandoned.
+// request is in progress, or the request cannot be abandoned, Abandon does
+// nothing. Synchronous requests cannot be abandoned.
 func (s *Session) Abandon(messageID MessageID) {
 	s.mu.Lock()
 	req := s.inflight[messageID]
 	var cancel context.CancelCauseFunc
-	if req != nil && req.state == sessionReqActive {
+	if req != nil && req.cancelable && (req.state == sessionReqActive || req.state == sessionReqCanceling) {
 		req.state = sessionReqAbandoned
-		cancel = req.cancel
+		req.signalDoneLocked()
+		cancel = req.cancelCtx
 	}
 	s.mu.Unlock()
 
@@ -1125,16 +1180,17 @@ func (s *Session) Abandon(messageID MessageID) {
 	}
 }
 
-// AbandonAll cancels all asynchronous requests currently in progress on the
-// session and prevents them from writing further responses. See
+// AbandonAll cancels all abandonable asynchronous requests currently in
+// progress on the session and prevents them from writing further responses. See
 // [Session.Abandon] for details.
 func (s *Session) AbandonAll() {
 	s.mu.Lock()
 	cancels := make([]context.CancelCauseFunc, 0, len(s.inflight))
 	for _, req := range s.inflight {
-		if req.state == sessionReqActive {
+		if req.cancelable && (req.state == sessionReqActive || req.state == sessionReqCanceling) {
 			req.state = sessionReqAbandoned
-			cancels = append(cancels, req.cancel)
+			req.signalDoneLocked()
+			cancels = append(cancels, req.cancelCtx)
 		}
 	}
 	s.mu.Unlock()
@@ -1142,6 +1198,68 @@ func (s *Session) AbandonAll() {
 	for _, cancel := range cancels {
 		cancel(ErrRequestAbandoned)
 	}
+}
+
+// Cancel requests cancellation of the asynchronous in-flight request with
+// messageID (RFC 3909) and waits until that request writes its final response
+// or finishes (or ctx is done or the session closes).
+//
+// Cancel returns nil if the target responded with [ResultCanceled] or an
+// [*Error] with [ResultNoSuchOperation], [ResultCannotCancel], or
+// [ResultTooLate] otherwise. If cancellation is already in progress for
+// messageID, Cancel returns [ResultTooLate] immediately. If ctx expires while
+// waiting, the target request remains canceled and ctx.Err() is returned.
+func (s *Session) Cancel(ctx context.Context, messageID MessageID) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	if s.state == sessionClosed {
+		s.mu.Unlock()
+		return ErrSessionClosed
+	}
+	req := s.inflight[messageID]
+	if req == nil {
+		s.mu.Unlock()
+		return &Error{Code: ResultNoSuchOperation}
+	}
+	if !req.cancelable {
+		s.mu.Unlock()
+		return &Error{Code: ResultCannotCancel}
+	}
+	if req.state != sessionReqActive {
+		s.mu.Unlock()
+		return &Error{Code: ResultTooLate}
+	}
+	req.state = sessionReqCanceling
+	done := make(chan struct{})
+	req.done = done
+	cancel := req.cancelCtx
+	s.mu.Unlock()
+
+	cancel(ErrRequestCanceled)
+
+	select {
+	case <-done:
+	case <-s.ctx.Done():
+		return ErrSessionClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	s.mu.Lock()
+	closed := s.state == sessionClosed
+	canceled := req.canceled
+	s.mu.Unlock()
+
+	if canceled {
+		return nil
+	}
+	if closed {
+		return ErrSessionClosed
+	}
+	return &Error{Code: ResultTooLate}
 }
 
 // WaitHandlers blocks until all running asynchronous request handlers return,

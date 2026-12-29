@@ -1242,6 +1242,480 @@ func TestSession_Abandon(t *testing.T) {
 	})
 }
 
+func TestSession_Cancel(t *testing.T) {
+	t.Parallel()
+
+	assertResultCode := func(t *testing.T, err error, want ldap.ResultCode) {
+		t.Helper()
+		ldapErr, ok := errors.AsType[*ldap.Error](err)
+		if !ok || ldapErr.Code != want {
+			t.Fatalf("Cancel() error = %#v, want *ldap.Error with %v", err, want)
+		}
+	}
+
+	t.Run("Success", func(t *testing.T) {
+		t.Parallel()
+
+		started := make(chan struct{})
+		causeCh := make(chan error, 1)
+		cancelErrCh := make(chan error, 1)
+
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				switch msg.Op.(type) {
+				case *ldap.SearchRequest:
+					close(started)
+					<-ctx.Done()
+					causeCh <- context.Cause(ctx)
+					// Non-final writes remain permitted before the final response.
+					if err := w.WriteResponse(&ldap.SearchResultEntry{ObjectName: "cn=partial"}); err != nil {
+						t.Errorf("WriteResponse(entry) during cancel error = %v", err)
+					}
+					_ = w.WriteResponse(&ldap.SearchResultDone{Code: ldap.ResultCanceled})
+				case *ldap.ExtendedRequest:
+					err := ldap.SessionFromContext(ctx).Cancel(ctx, 1)
+					cancelErrCh <- err
+					_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultSuccess})
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}}})
+		<-started
+		mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+
+		// Expect partial entry, SearchResultDone(canceled), and Cancel response.
+		var gotDone, gotCancel bool
+		for range 3 {
+			msg := mustRead(t, c)
+			switch op := msg.Op.(type) {
+			case *ldap.SearchResultEntry:
+			case *ldap.SearchResultDone:
+				gotDone = op.Code == ldap.ResultCanceled
+			case *ldap.ExtendedResponse:
+				gotCancel = msg.ID == 2 && op.Code == ldap.ResultSuccess
+			default:
+				t.Fatalf("unexpected message %#v", msg)
+			}
+		}
+		if !gotDone || !gotCancel {
+			t.Fatalf("gotDone=%v gotCancel=%v, want both true", gotDone, gotCancel)
+		}
+		if cause := <-causeCh; !errors.Is(cause, ldap.ErrRequestCanceled) {
+			t.Fatalf("target context.Cause = %v, want ErrRequestCanceled", cause)
+		}
+		if err := <-cancelErrCh; err != nil {
+			t.Fatalf("Cancel() error = %v, want nil", err)
+		}
+	})
+
+	t.Run("TooLate", func(t *testing.T) {
+		t.Parallel()
+
+		for name, writeResp := range map[string]bool{
+			"RespondedSuccess": true,
+			"NoFinalResponse":  false,
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				synctest.Test(t, func(t *testing.T) {
+					started := make(chan struct{})
+					release := make(chan struct{})
+					cancelErrCh := make(chan error, 1)
+
+					srv := &ldap.Server{
+						Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+							switch msg.Op.(type) {
+							case *ldap.DelRequest:
+								close(started)
+								<-release
+								if writeResp {
+									_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultSuccess})
+								}
+							case *ldap.ExtendedRequest:
+								cancelErrCh <- ldap.SessionFromContext(ctx).Cancel(ctx, 1)
+								_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultTooLate})
+							}
+						}),
+					}
+					c := dialServer(t, startServer(t, srv))
+
+					mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}})
+					<-started
+					mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+					// Wait until Cancel is blocked waiting on request 1.
+					synctest.Wait()
+					close(release)
+
+					reads := 1
+					if writeResp {
+						reads = 2
+					}
+					for range reads {
+						mustRead(t, c)
+					}
+					assertResultCode(t, <-cancelErrCh, ldap.ResultTooLate)
+				})
+			})
+		}
+	})
+
+	t.Run("NoSuchOperation", func(t *testing.T) {
+		t.Parallel()
+
+		errCh := make(chan error, 2)
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				sess := ldap.SessionFromContext(ctx)
+				if _, ok := msg.Op.(*ldap.BindRequest); ok {
+					// Synchronous operations are not in inflight.
+					errCh <- sess.Cancel(ctx, msg.ID)
+					errCh <- sess.Cancel(ctx, 999)
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+		roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}}})
+
+		assertResultCode(t, <-errCh, ldap.ResultNoSuchOperation)
+		assertResultCode(t, <-errCh, ldap.ResultNoSuchOperation)
+	})
+
+	t.Run("CannotCancelSelfAndOtherCancel", func(t *testing.T) {
+		t.Parallel()
+
+		searchStarted := make(chan struct{})
+		cancelStarted := make(chan struct{})
+		releaseSearch := make(chan struct{})
+		selfErrCh := make(chan error, 1)
+		otherErrCh := make(chan error, 1)
+
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				sess := ldap.SessionFromContext(ctx)
+				switch msg.ID {
+				case 1:
+					close(searchStarted)
+					<-releaseSearch
+					_ = w.WriteResponse(&ldap.SearchResultDone{Code: ldap.ResultCanceled})
+				case 2:
+					// Attempt to cancel self first, then block canceling ID 1.
+					selfErrCh <- sess.Cancel(ctx, 2)
+					close(cancelStarted)
+					_ = sess.Cancel(ctx, 1)
+					_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultSuccess})
+				case 3:
+					otherErrCh <- sess.Cancel(ctx, 2)
+					_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultCannotCancel})
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}}})
+		<-searchStarted
+		mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+		<-cancelStarted
+		mustWrite(t, c, ldap.Message{ID: 3, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+
+		if resp := mustRead(t, c); resp.ID != 3 {
+			t.Fatalf("response ID = %d, want 3", resp.ID)
+		}
+		assertResultCode(t, <-selfErrCh, ldap.ResultCannotCancel)
+		assertResultCode(t, <-otherErrCh, ldap.ResultCannotCancel)
+
+		close(releaseSearch)
+		for range 2 {
+			mustRead(t, c)
+		}
+	})
+
+	t.Run("AbandonInteraction", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			searchStarted := make(chan struct{})
+			cancelStarted := make(chan struct{})
+			releaseSearch := make(chan struct{})
+			defer close(releaseSearch)
+			cancelCtxDone := make(chan error, 1)
+			cancelErrCh := make(chan error, 1)
+
+			srv := &ldap.Server{
+				Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+					sess := ldap.SessionFromContext(ctx)
+					switch msg.ID {
+					case 1:
+						close(searchStarted)
+						<-releaseSearch
+					case 2:
+						close(cancelStarted)
+						err := sess.Cancel(ctx, 1)
+						cancelCtxDone <- ctx.Err()
+						cancelErrCh <- err
+						_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultTooLate})
+					}
+				}),
+			}
+			c := dialServer(t, startServer(t, srv))
+
+			mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}}})
+			<-searchStarted
+			mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+			<-cancelStarted
+			synctest.Wait()
+
+			// Abandoning Cancel itself must be ignored per RFC 3909.
+			mustWrite(t, c, ldap.Message{ID: 3, Op: &ldap.AbandonRequest{MessageID: 2}})
+			synctest.Wait()
+
+			// Abandoning the target unblocks Cancel with ResultTooLate.
+			mustWrite(t, c, ldap.Message{ID: 4, Op: &ldap.AbandonRequest{MessageID: 1}})
+			if resp := mustRead(t, c); resp.ID != 2 {
+				t.Fatalf("response ID = %d, want 2", resp.ID)
+			}
+			if err := <-cancelCtxDone; err != nil {
+				t.Errorf("Cancel handler ctx.Err() = %v, want nil (Cancel must not be abandoned)", err)
+			}
+			assertResultCode(t, <-cancelErrCh, ldap.ResultTooLate)
+		})
+	})
+
+	t.Run("BindAbandonAllWhileCanceling", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			searchStarted := make(chan struct{})
+			cancelStarted := make(chan struct{})
+			releaseSearch := make(chan struct{})
+			released := false
+			release := func() {
+				if !released {
+					released = true
+					close(releaseSearch)
+				}
+			}
+			defer release()
+			cancelCtxDone := make(chan error, 1)
+			cancelErrCh := make(chan error, 1)
+
+			srv := &ldap.Server{
+				Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+					sess := ldap.SessionFromContext(ctx)
+					switch msg.Op.(type) {
+					case *ldap.SearchRequest:
+						close(searchStarted)
+						<-releaseSearch
+					case *ldap.ExtendedRequest:
+						close(cancelStarted)
+						err := sess.Cancel(ctx, 1)
+						cancelCtxDone <- ctx.Err()
+						cancelErrCh <- err
+						_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultTooLate})
+					case *ldap.BindRequest:
+						_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+					}
+				}),
+			}
+			c := dialServer(t, startServer(t, srv))
+
+			mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}}})
+			<-searchStarted
+			mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+			<-cancelStarted
+			synctest.Wait()
+
+			// Bind triggers AbandonAll + WaitHandlers in ProtocolDefaults: target 1
+			// is abandoned (unblocking Cancel 2 immediately even before target 1
+			// returns), while Cancel 2 itself is not abandoned and sends its response.
+			mustWrite(t, c, ldap.Message{
+				ID: 3,
+				Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
+			})
+
+			cancelResp := mustRead(t, c)
+			if er, ok := cancelResp.Op.(*ldap.ExtendedResponse); !ok || cancelResp.ID != 2 || er.Code != ldap.ResultTooLate {
+				t.Fatalf("cancel response = %#v, want ID 2 ExtendedResponse(tooLate)", cancelResp)
+			}
+			if err := <-cancelCtxDone; err != nil {
+				t.Errorf("Cancel handler ctx.Err() = %v, want nil (Cancel must not be abandoned)", err)
+			}
+			assertResultCode(t, <-cancelErrCh, ldap.ResultTooLate)
+
+			// Release target 1 so Bind's WaitHandlers completes.
+			release()
+			bindResp := mustRead(t, c)
+			if br, ok := bindResp.Op.(*ldap.BindResponse); !ok || bindResp.ID != 3 || br.Code != ldap.ResultSuccess {
+				t.Fatalf("bind response = %#v, want ID 3 BindResponse(success)", bindResp)
+			}
+		})
+	})
+
+	t.Run("DuplicateCancel", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			firstErrCh := make(chan error, 1)
+			secondErrCh := make(chan error, 1)
+
+			srv := &ldap.Server{
+				Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+					sess := ldap.SessionFromContext(ctx)
+					switch msg.ID {
+					case 1:
+						close(started)
+						<-release
+						_ = w.WriteResponse(&ldap.SearchResultDone{Code: ldap.ResultCanceled})
+					case 2:
+						firstErrCh <- sess.Cancel(ctx, 1)
+						_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultSuccess})
+					case 3:
+						secondErrCh <- sess.Cancel(ctx, 1)
+						_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultTooLate})
+					}
+				}),
+			}
+			c := dialServer(t, startServer(t, srv))
+
+			mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}}})
+			<-started
+			mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+			synctest.Wait()
+			mustWrite(t, c, ldap.Message{ID: 3, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+			if resp := mustRead(t, c); resp.ID != 3 {
+				t.Fatalf("response ID = %d, want 3", resp.ID)
+			}
+			assertResultCode(t, <-secondErrCh, ldap.ResultTooLate)
+
+			close(release)
+			for range 2 {
+				mustRead(t, c)
+			}
+			if err := <-firstErrCh; err != nil {
+				t.Fatalf("first Cancel() error = %v, want nil", err)
+			}
+		})
+	})
+
+	t.Run("ContextAndSessionClose", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			defer close(release)
+			expiredErrCh := make(chan error, 1)
+			timeoutErrCh := make(chan error, 1)
+			waitingCloseErrCh := make(chan error, 1)
+			sessCh := make(chan *ldap.Session, 1)
+
+			srv := &ldap.Server{
+				Handler: ldap.HandlerFunc(func(ctx context.Context, _ ldap.ResponseWriter, msg ldap.Message) {
+					sess := ldap.SessionFromContext(ctx)
+					switch msg.ID {
+					case 1, 3:
+						started <- struct{}{}
+						<-release
+					case 2:
+						canceledCtx, cancel := context.WithCancel(ctx)
+						cancel()
+						// Already-canceled caller ctx must not touch target.
+						expiredErrCh <- sess.Cancel(canceledCtx, 1)
+
+						shortCtx, shortCancel := context.WithTimeout(ctx, time.Second)
+						defer shortCancel()
+						timeoutErrCh <- sess.Cancel(shortCtx, 1)
+					case 4:
+						// Wait with a non-cancelable context so only session close unblocks Cancel.
+						waitingCloseErrCh <- sess.Cancel(context.WithoutCancel(ctx), 3)
+					}
+				}),
+				SessionContext: func(ctx context.Context, s *ldap.Session) context.Context {
+					sessCh <- s
+					return ctx
+				},
+			}
+			c := dialServer(t, startServer(t, srv))
+			sess := <-sessCh
+
+			mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}}})
+			<-started
+			mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+
+			if err := <-expiredErrCh; !errors.Is(err, context.Canceled) {
+				t.Fatalf("Cancel(canceledCtx) = %v, want context.Canceled", err)
+			}
+			if err := <-timeoutErrCh; !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Cancel(shortCtx) = %v, want context.DeadlineExceeded", err)
+			}
+
+			mustWrite(t, c, ldap.Message{ID: 3, Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "cn"}}})
+			<-started
+			mustWrite(t, c, ldap.Message{ID: 4, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+			synctest.Wait()
+
+			// Closing the session unblocks a waiting Cancel with ErrSessionClosed.
+			_ = sess.Close()
+			if err := <-waitingCloseErrCh; !errors.Is(err, ldap.ErrSessionClosed) {
+				t.Fatalf("Cancel(during close) = %v, want ErrSessionClosed", err)
+			}
+			if err := sess.Cancel(t.Context(), 3); !errors.Is(err, ldap.ErrSessionClosed) {
+				t.Fatalf("Cancel(after close) = %v, want ErrSessionClosed", err)
+			}
+		})
+	})
+
+	t.Run("EncodeErrorRollback", func(t *testing.T) {
+		t.Parallel()
+
+		started := make(chan struct{})
+		cancelErrCh := make(chan error, 1)
+
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				switch msg.Op.(type) {
+				case *ldap.DelRequest:
+					close(started)
+					<-ctx.Done()
+					// Invalid empty Referral and typed-nil responses trigger *EncodeError;
+					// rollback must preserve canceling state for the fallback write.
+					if err := w.WriteResponse((*ldap.DelResponse)(nil)); err == nil {
+						t.Error("typed-nil WriteResponse error = nil, want *EncodeError")
+					} else if _, ok := errors.AsType[*ldap.EncodeError](err); !ok {
+						t.Errorf("typed-nil WriteResponse error = %T, want *EncodeError", err)
+					}
+					if err := w.WriteResponse(&ldap.DelResponse{
+						Code: ldap.ResultReferral, Referral: []ldap.URI{},
+					}); err == nil {
+						t.Error("invalid WriteResponse error = nil, want *EncodeError")
+					}
+					_ = w.WriteResponse(&ldap.DelResponse{Code: ldap.ResultCanceled})
+				case *ldap.ExtendedRequest:
+					cancelErrCh <- ldap.SessionFromContext(ctx).Cancel(ctx, 1)
+					_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultSuccess})
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.DelRequest{Entry: "cn=x"}})
+		<-started
+		mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
+
+		for range 2 {
+			mustRead(t, c)
+		}
+		if err := <-cancelErrCh; err != nil {
+			t.Fatalf("Cancel() after EncodeError fallback to ResultCanceled = %v, want nil", err)
+		}
+	})
+}
+
 func TestSession_WaitHandlers(t *testing.T) {
 	t.Parallel()
 
