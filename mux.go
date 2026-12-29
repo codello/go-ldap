@@ -454,8 +454,6 @@ func (m *ServeMux) HandleUnbind(fn func(ctx context.Context, req *UnbindRequest)
 // HandleAbandon registers fn to handle [AbandonRequest] messages. Abandon
 // requests run synchronously on the session's read loop, so fn should not
 // block (see [Server.Synchronous]). HandleAbandon panics if fn is nil.
-//
-// Note that [ProtocolDefaults] doesn't forward Abandon requests.
 func (m *ServeMux) HandleAbandon(fn func(ctx context.Context, req *AbandonRequest), opts ...HandleOption) {
 	if fn == nil {
 		panic("ldap: nil abandon handler")

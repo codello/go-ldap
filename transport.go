@@ -121,15 +121,15 @@ func parseDialURL(rawURL string) (dialTarget, error) {
 		if rest == "" {
 			return dialTarget{}, errors.New("ldap: missing socket path in ldapi URL")
 		}
-		if strings.ContainsAny(rest, "?#") {
-			return dialTarget{}, errors.New("ldap: ldapi URL must not contain query or fragment")
-		}
-		if !strings.HasPrefix(rest, "/") && strings.Contains(rest, "/") {
+		if strings.ContainsAny(rest, "?#") || (!strings.HasPrefix(rest, "/") && strings.Contains(rest, "/")) {
 			return dialTarget{}, errors.New("ldap: invalid ldapi URL")
 		}
 		path, err := url.PathUnescape(rest)
 		if err != nil {
 			return dialTarget{}, fmt.Errorf("ldap: invalid ldapi URL: %w", err)
+		}
+		if !strings.HasPrefix(path, "/") {
+			return dialTarget{}, errors.New("ldap: invalid ldapi URL")
 		}
 		return dialTarget{network: "unix", addr: path}, nil
 	}
@@ -253,7 +253,8 @@ func (t *Transport) RoundTrip(ctx context.Context, req Request, controls ...Cont
 }
 
 // Close closes the managed session, cancels any in-flight dial, and causes
-// future [Transport.RoundTrip] calls to fail with [ErrTransportClosed].
+// future [Transport.RoundTrip] calls to fail with [ErrTransportClosed]. Calling
+// Close more than once has no effect and returns nil.
 func (t *Transport) Close() error {
 	t.mu.Lock()
 	if t.closed {
@@ -282,71 +283,60 @@ func (t *Transport) Close() error {
 // no live session exists, acquire dials a new session. Callers must pair a
 // successful acquire with [Transport.release].
 func (t *Transport) acquire(ctx context.Context) (*ClientSession, error) {
-	var waited *transportDial
-	for {
-		t.mu.Lock()
-		if t.closed {
-			t.mu.Unlock()
-			return nil, ErrTransportClosed
-		}
-		if err := ctx.Err(); err != nil {
-			t.mu.Unlock()
-			return nil, err
-		}
-		if t.sess != nil {
-			if t.sess.Context().Err() == nil {
-				sess := t.sess
-				t.inFlight++
-				t.updateIdleTimerLocked()
-				t.mu.Unlock()
-				return sess, nil
-			}
-			// Previous session already closed; drop it before dialing.
-			t.sess = nil
-			t.inFlight = 0
-			t.updateIdleTimerLocked()
-		}
-		if waited != nil {
-			// A dial we just waited on completed, but its session already died.
-			t.mu.Unlock()
-			if err := waited.sess.closeError(); err != nil {
-				return nil, err
-			}
-			return nil, ErrSessionClosed
-		}
-
-		call := t.dialing
-		if call == nil {
-			dialCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-			call = &transportDial{
-				ctx:     dialCtx,
-				cancel:  cancel,
-				done:    make(chan struct{}),
-				waiters: 1,
-			}
-			t.dialing = call
-			go t.runDial(call)
-		} else {
-			call.waiters++
-		}
+	t.mu.Lock()
+	if t.closed {
 		t.mu.Unlock()
+		return nil, ErrTransportClosed
+	}
+	if err := ctx.Err(); err != nil {
+		t.mu.Unlock()
+		return nil, err
+	}
+	if t.sess != nil {
+		if t.sess.Context().Err() == nil {
+			sess := t.sess
+			t.inFlight++
+			t.updateIdleTimerLocked()
+			t.mu.Unlock()
+			return sess, nil
+		}
+		// Previous session already closed; drop it before dialing.
+		t.sess = nil
+		t.inFlight = 0
+		t.updateIdleTimerLocked()
+	}
 
-		select {
-		case <-call.done:
-			if call.err != nil {
-				return nil, call.err
-			}
-			waited = call
-		case <-ctx.Done():
-			t.mu.Lock()
+	call := t.dialing
+	if call == nil {
+		dialCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		call = &transportDial{
+			ctx:    dialCtx,
+			cancel: cancel,
+			done:   make(chan struct{}),
+		}
+		t.dialing = call
+		go t.runDial(call)
+	}
+	// we consider ourselves a waiter
+	call.waiters++
+	t.mu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.sess, call.err
+	case <-ctx.Done():
+		t.mu.Lock()
+		if call.sess != nil {
+			t.releaseLocked(call.sess)
+		} else {
 			call.waiters--
 			if call.waiters == 0 && t.dialing == call {
 				t.dialing = nil
 				call.cancel()
 			}
-			t.mu.Unlock()
-			return nil, ctx.Err()
 		}
+		t.mu.Unlock()
+		return nil, ctx.Err()
 	}
 }
 
@@ -384,7 +374,8 @@ func (t *Transport) runDial(call *transportDial) {
 		call.err = call.ctx.Err()
 	default:
 		t.sess = sess
-		t.inFlight = 0
+		t.inFlight = call.waiters
+		call.waiters = 0
 		call.sess = sess
 		t.updateIdleTimerLocked()
 	}
@@ -400,6 +391,10 @@ func (t *Transport) runDial(call *transportDial) {
 func (t *Transport) release(sess *ClientSession) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.releaseLocked(sess)
+}
+
+func (t *Transport) releaseLocked(sess *ClientSession) {
 	if t.sess != sess || t.inFlight == 0 {
 		return
 	}

@@ -170,6 +170,7 @@ func TestDialer_URLParsing(t *testing.T) {
 			"ldapi empty":         "ldapi://",
 			"ldapi query":         "ldapi:///tmp/s?q=1",
 			"ldapi fragment":      "ldapi:///tmp/s#f",
+			"ldapi host":          "ldapi://localhost",
 			"ldapi host and path": "ldapi://localhost/tmp/s",
 			"ldapi bad escape":    "ldapi://%ZZ",
 		}
@@ -648,6 +649,23 @@ func TestTransport_IdleTimeout(t *testing.T) {
 			}
 		})
 	})
+	t.Run("ShortTimeoutDuringDialHandoff", func(t *testing.T) {
+		t.Parallel()
+		ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
+		tr := &ldap.Transport{
+			URL:         "ldap://example.com",
+			Dialer:      &ldap.Dialer{DialContext: ln.DialContext},
+			IdleTimeout: time.Nanosecond,
+		}
+		defer tr.Close()
+
+		client := &ldap.Client{Transport: tr}
+		for range 10 {
+			if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+				t.Fatalf("Del() error = %v", err)
+			}
+		}
+	})
 }
 
 func TestTransport_Close(t *testing.T) {
@@ -675,6 +693,9 @@ func TestTransport_Close(t *testing.T) {
 
 		if err := tr.Close(); err != nil {
 			t.Fatalf("Close() error = %v", err)
+		}
+		if err := tr.Close(); err != nil {
+			t.Errorf("second Close() error = %v", err)
 		}
 		if !conn.closed.Load() {
 			t.Error("managed connection was not closed")
