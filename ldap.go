@@ -36,6 +36,9 @@ type MessageID uint32
 // RFC 4511, section 4.1.2).
 type OID string
 
+// URI is a Uniform Resource Identifier string (RFC 4511, section 4.1.10).
+type URI string
+
 // Well-known LDAP extended operation and notification OIDs defined in RFC 4511.
 const (
 	// OIDNoticeOfDisconnection is the OID of the Notice of Disconnection
@@ -74,8 +77,29 @@ func isOIDNumber(s string) bool {
 	return true
 }
 
-// URI is a Uniform Resource Identifier string (RFC 4511, section 4.1.10).
-type URI string
+// isKeystring reports whether s matches the keystring production of RFC 4512,
+// section 1.4: an ASCII letter followed by ASCII letters, digits, or hyphens.
+// lower reports whether s contains no uppercase ASCII letters.
+func isKeystring(s string) (valid, lower bool) {
+	if s == "" {
+		return false, false
+	}
+	lower = true
+	for i := range len(s) {
+		c := s[i]
+		isUpper := c >= 'A' && c <= 'Z'
+		isLower := c >= 'a' && c <= 'z'
+		if i == 0 && !isLower && !isUpper {
+			return false, false
+		}
+		if isUpper {
+			lower = false
+		} else if !isLower && (c < '0' || c > '9') && c != '-' {
+			return false, false
+		}
+	}
+	return true, lower
+}
 
 // Control carries extension data on an LDAP [Message] (RFC 4511,
 // section 4.1.11).

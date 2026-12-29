@@ -140,27 +140,3 @@ func (a *AuthzID) UnmarshalText(text []byte) error {
 	*a = id
 	return nil
 }
-
-// isKeystring reports whether s matches the keystring production of RFC 4512,
-// section 1.4: an ASCII letter followed by ASCII letters, digits, or hyphens.
-// lower reports whether s contains no uppercase ASCII letters.
-func isKeystring(s string) (valid, lower bool) {
-	if s == "" {
-		return false, false
-	}
-	lower = true
-	for i := range len(s) {
-		c := s[i]
-		isUpper := c >= 'A' && c <= 'Z'
-		isLower := c >= 'a' && c <= 'z'
-		if i == 0 && !isLower && !isUpper {
-			return false, false
-		}
-		if isUpper {
-			lower = false
-		} else if !isLower && (c < '0' || c > '9') && c != '-' {
-			return false, false
-		}
-	}
-	return true, lower
-}

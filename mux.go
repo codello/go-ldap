@@ -212,21 +212,6 @@ func newMuxHandler(fn func(*muxContext, Message), opts ...HandleOption) muxHandl
 	return h
 }
 
-// ExtendedMarshaler is implemented by typed extended operation messages that
-// encode to an [*ExtendedRequest] or [*ExtendedResponse].
-type ExtendedMarshaler[T any] interface {
-	MarshalExtended() (*T, error)
-}
-
-// ExtendedUnmarshaler is implemented by pointers to typed extended operation
-// messages that decode from an [*ExtendedRequest] or [*ExtendedResponse].
-//
-// Implementations for [*ExtendedResponse] should check the result code and
-// return an [*Error] when the response reports an LDAP error.
-type ExtendedUnmarshaler[T any] interface {
-	UnmarshalExtended(v *T) error
-}
-
 // ServeMux routes LDAP requests to registered handler functions. The zero value
 // is ready to use.
 //

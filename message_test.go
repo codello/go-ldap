@@ -613,3 +613,100 @@ func TestMessageEnum_String(t *testing.T) {
 		})
 	}
 }
+
+const testExtOID ldap.OID = "1.3.6.1.4.1.99999.101"
+
+type testExtReq struct {
+	Payload string
+}
+
+func (r *testExtReq) UnmarshalExtended(req *ldap.ExtendedRequest) error {
+	if req == nil || req.Name != testExtOID {
+		return errors.New("unexpected request")
+	}
+	if string(req.Value) == "bad" {
+		return errors.New("bad request")
+	}
+	r.Payload = string(req.Value)
+	return nil
+}
+
+type testExtResp struct {
+	Payload string
+	Fail    bool
+}
+
+func (r *testExtResp) MarshalExtended() (*ldap.ExtendedResponse, error) {
+	if r.Fail {
+		return nil, errors.New("marshal failed")
+	}
+	return &ldap.ExtendedResponse{
+		Code:  ldap.ResultSuccess,
+		Name:  testExtOID,
+		Value: []byte(r.Payload),
+	}, nil
+}
+
+func (r *testExtResp) UnmarshalExtended(resp *ldap.ExtendedResponse) error {
+	if resp == nil || resp.Name != testExtOID {
+		return errors.New("unexpected response")
+	}
+	r.Payload = string(resp.Value)
+	return nil
+}
+
+func TestExtended_Unmarshal(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Request", func(t *testing.T) {
+		t.Parallel()
+
+		req := &ldap.ExtendedRequest{Name: testExtOID, Value: []byte("ping")}
+		got, err := req.Unmarshal[testExtReq]()
+		if err != nil || got.Payload != "ping" {
+			t.Fatalf("Unmarshal() = (%+v, %v), want ({Payload: ping}, nil)", got, err)
+		}
+
+		raw, err := req.Unmarshal[ldap.ExtendedRequest]()
+		if err != nil || raw.Name != testExtOID || string(raw.Value) != "ping" {
+			t.Fatalf("Unmarshal[ExtendedRequest]() = (%+v, %v)", raw, err)
+		}
+
+		if _, err := (&ldap.ExtendedRequest{Name: testExtOID, Value: []byte("bad")}).Unmarshal[testExtReq](); err == nil {
+			t.Fatal("Unmarshal(bad) error = nil, want non-nil")
+		}
+		var nilReq *ldap.ExtendedRequest
+		if _, err := nilReq.Unmarshal[testExtReq](); err == nil {
+			t.Fatal("nil.Unmarshal() error = nil, want non-nil")
+		}
+		if _, err := nilReq.MarshalExtended(); err == nil {
+			t.Fatal("nil.MarshalExtended() error = nil, want non-nil")
+		}
+	})
+
+	t.Run("Response", func(t *testing.T) {
+		t.Parallel()
+
+		resp := &ldap.ExtendedResponse{Code: ldap.ResultSuccess, Name: testExtOID, Value: []byte("pong")}
+		got, err := resp.Unmarshal[testExtResp]()
+		if err != nil || got.Payload != "pong" {
+			t.Fatalf("Unmarshal() = (%+v, %v), want ({Payload: pong}, nil)", got, err)
+		}
+
+		raw, err := resp.Unmarshal[ldap.ExtendedResponse]()
+		if err != nil || raw.Name != testExtOID || string(raw.Value) != "pong" {
+			t.Fatalf("Unmarshal[ExtendedResponse]() = (%+v, %v)", raw, err)
+		}
+
+		if _, err := (&ldap.ExtendedResponse{Name: "1.2.3.4"}).Unmarshal[testExtResp](); err == nil {
+			t.Fatal("Unmarshal(wrong OID) error = nil, want non-nil")
+		}
+		var nilResp *ldap.ExtendedResponse
+		if _, err := nilResp.Unmarshal[testExtResp](); err == nil {
+			t.Fatal("nil.Unmarshal() error = nil, want non-nil")
+		}
+		if _, err := nilResp.MarshalExtended(); err == nil {
+			t.Fatal("nil.MarshalExtended() error = nil, want non-nil")
+		}
+	})
+}

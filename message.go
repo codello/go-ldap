@@ -265,6 +265,21 @@ type AbandonRequest struct {
 	MessageID MessageID
 }
 
+// ExtendedMarshaler is implemented by typed extended operation messages that
+// encode to an [*ExtendedRequest] or [*ExtendedResponse].
+type ExtendedMarshaler[T any] interface {
+	MarshalExtended() (*T, error)
+}
+
+// ExtendedUnmarshaler is implemented by pointers to typed extended operation
+// messages that decode from an [*ExtendedRequest] or [*ExtendedResponse].
+//
+// Implementations for [*ExtendedResponse] should check the result code and
+// return an [*Error] when the response reports an LDAP error.
+type ExtendedUnmarshaler[T any] interface {
+	UnmarshalExtended(v *T) error
+}
+
 // ExtendedRequest invokes an extended operation identified by Name (RFC 4511,
 // section 4.12).
 //
