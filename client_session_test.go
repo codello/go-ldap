@@ -1154,6 +1154,126 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 		})
 	})
 
+	t.Run("TLS blocked write cancellation does not wait for close_notify", func(t *testing.T) {
+		t.Parallel()
+		cert := mustSelfSignedCert(t)
+		synctest.Test(t, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			defer serverConn.Close()
+
+			serverTLS := tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{cert}})
+			handshakeDone := make(chan error, 1)
+			go func() {
+				handshakeDone <- serverTLS.HandshakeContext(t.Context())
+			}()
+
+			clientTLS := tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true})
+			sess, err := ldap.NewClientSession(t.Context(), clientTLS, nil)
+			if err != nil {
+				t.Fatalf("NewClientSession() error = %v", err)
+			}
+			defer sess.Close()
+			if err := <-handshakeDone; err != nil {
+				t.Fatalf("server HandshakeContext() error = %v", err)
+			}
+
+			// Server stops reading after handshake; blocked write must cancel
+			// promptly without waiting 5s for TLS close_notify.
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			_, err = (&ldap.Client{Transport: sess}).Compare(ctx, &ldap.CompareRequest{
+				Entry: "cn=a",
+				AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
+			})
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Compare error = %v, want context.DeadlineExceeded", err)
+			}
+			if elapsed := time.Since(start); elapsed >= time.Second {
+				t.Errorf("Compare took %v, want < 1s (blocked on TLS close_notify)", elapsed)
+			}
+		})
+	})
+
+	t.Run("TLS Close on stalled peer does not wait for close_notify", func(t *testing.T) {
+		t.Parallel()
+		cert := mustSelfSignedCert(t)
+		synctest.Test(t, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			defer serverConn.Close()
+
+			serverTLS := tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{cert}})
+			handshakeDone := make(chan error, 1)
+			go func() {
+				handshakeDone <- serverTLS.HandshakeContext(t.Context())
+			}()
+
+			clientTLS := tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true})
+			sess, err := ldap.NewClientSession(t.Context(), clientTLS, nil)
+			if err != nil {
+				t.Fatalf("NewClientSession() error = %v", err)
+			}
+			if err := <-handshakeDone; err != nil {
+				t.Fatalf("server HandshakeContext() error = %v", err)
+			}
+
+			// Server stops reading; Close must give up after Unbind timeout
+			// and abort the underlying conn without a 5s close_notify wait.
+			start := time.Now()
+			if err := sess.Close(); err != nil {
+				t.Fatalf("Close() error = %v, want nil", err)
+			}
+			if elapsed := time.Since(start); elapsed >= time.Second {
+				t.Errorf("Close() took %v, want < 1s (blocked on TLS close_notify)", elapsed)
+			}
+		})
+	})
+
+	t.Run("TLS Close while write is blocked aborts promptly", func(t *testing.T) {
+		t.Parallel()
+		cert := mustSelfSignedCert(t)
+		synctest.Test(t, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			defer serverConn.Close()
+
+			serverTLS := tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{cert}})
+			handshakeDone := make(chan error, 1)
+			go func() {
+				handshakeDone <- serverTLS.HandshakeContext(t.Context())
+			}()
+
+			clientTLS := tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true})
+			sess, err := ldap.NewClientSession(t.Context(), clientTLS, nil)
+			if err != nil {
+				t.Fatalf("NewClientSession() error = %v", err)
+			}
+			if err := <-handshakeDone; err != nil {
+				t.Fatalf("server HandshakeContext() error = %v", err)
+			}
+
+			writeDone := make(chan error, 1)
+			go func() {
+				_, err := (&ldap.Client{Transport: sess}).Compare(t.Context(), &ldap.CompareRequest{
+					Entry: "cn=a",
+					AVA:   ldap.AttributeValueAssertion{Attribute: "cn", Value: []byte("a")},
+				})
+				writeDone <- err
+			}()
+			synctest.Wait()
+
+			start := time.Now()
+			if err := sess.Close(); err != nil {
+				t.Fatalf("Close() error = %v, want nil", err)
+			}
+			if elapsed := time.Since(start); elapsed >= time.Second {
+				t.Errorf("Close() took %v, want < 1s", elapsed)
+			}
+			if err := <-writeDone; err == nil {
+				t.Fatal("blocked Compare() error = nil, want error after Close()")
+			}
+		})
+	})
+
 	t.Run("TLS handshake in NewClientSession respects caller timeout", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
@@ -1406,4 +1526,72 @@ func TestClientSession_ImmediateDisconnectBeforeFirstOp(t *testing.T) {
 	if !ok || cause.Code != ldap.ResultUnavailable || cause.DiagnosticMessage != "overloaded" {
 		t.Fatalf("context.Cause() = %v, want ResultUnavailable(overloaded)", context.Cause(sess.Context()))
 	}
+}
+
+func TestClientSession_TerminateClosesNetConnWrapper(t *testing.T) {
+	t.Parallel()
+	cert := mustSelfSignedCert(t)
+
+	cases := map[string]struct {
+		useTLS bool
+	}{
+		"plain":     {useTLS: false},
+		"below TLS": {useTLS: true},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				clientConn, serverConn := net.Pipe()
+				wrapper := &netConnWrapper{Conn: clientConn}
+
+				var conn net.Conn = wrapper
+				var handshakeDone chan error
+				if tc.useTLS {
+					serverTLS := tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{cert}})
+					handshakeDone = make(chan error, 1)
+					go func() {
+						handshakeDone <- serverTLS.HandshakeContext(t.Context())
+					}()
+					conn = tls.Client(wrapper, &tls.Config{InsecureSkipVerify: true})
+				}
+
+				sess, err := ldap.NewClientSession(t.Context(), conn, nil)
+				if err != nil {
+					_ = serverConn.Close()
+					t.Fatalf("NewClientSession() error = %v", err)
+				}
+				if handshakeDone != nil {
+					if err := <-handshakeDone; err != nil {
+						_ = sess.Close()
+						t.Fatalf("server HandshakeContext() error = %v", err)
+					}
+				}
+
+				_ = serverConn.Close()
+				<-sess.Context().Done()
+				synctest.Wait()
+				_ = sess.Close()
+
+				if !wrapper.closed.Load() {
+					t.Error("caller NetConn wrapper Close() was not called after peer disconnect")
+				}
+			})
+		})
+	}
+}
+
+// netConnWrapper wraps a net.Conn and exposes NetConn() to verify abortive
+// close does not bypass caller-supplied wrappers.
+type netConnWrapper struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (w *netConnWrapper) NetConn() net.Conn { return w.Conn }
+
+func (w *netConnWrapper) Close() error {
+	w.closed.Store(true)
+	return w.Conn.Close()
 }

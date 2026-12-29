@@ -349,6 +349,10 @@ func (s *ClientSession) terminate(err error) error {
 	rc := s.conn.NetConn()
 	s.mu.Unlock()
 
+	// Close below *tls.Conn to avoid tls.Conn.Close's 5s close_notify wait.
+	if tc, ok := rc.(*tls.Conn); ok {
+		rc = tc.NetConn()
+	}
 	_ = rc.Close()
 	return err
 }
@@ -358,10 +362,10 @@ func (s *ClientSession) closeError() error {
 	return context.Cause(s.ctx)
 }
 
-// Close sends a best-effort [UnbindRequest] to in-flight requests, closes the
+// Close sends a best-effort [UnbindRequest] to the server, closes the
 // underlying connection, and cancels the session context with
-// [ErrSessionClosed]. Calling Close more than once has no effect and returns
-// nil.
+// [ErrSessionClosed]. In-flight requests fail with [ErrSessionClosed]. Calling
+// Close more than once has no effect and returns nil.
 func (s *ClientSession) Close() error {
 	s.mu.Lock()
 	select {
@@ -375,13 +379,22 @@ func (s *ClientSession) Close() error {
 	id, idErr := s.allocIDLocked()
 	s.mu.Unlock()
 
+	graceful := false
 	if idErr == nil && s.writeMu.tryLock() {
 		_ = rc.SetWriteDeadline(time.Now().Add(defaultUnbindWriteTimeout))
-		_ = s.conn.WriteMessage(Message{ID: id, Op: &UnbindRequest{}})
+		if err := s.conn.WriteMessage(Message{ID: id, Op: &UnbindRequest{}}); err == nil {
+			graceful = true
+		}
 		_ = rc.SetWriteDeadline(time.Time{})
 		s.writeMu.unlock()
 	}
 
+	if !graceful {
+		// Close below *tls.Conn to avoid tls.Conn.Close's 5s close_notify wait.
+		if tc, ok := rc.(*tls.Conn); ok {
+			rc = tc.NetConn()
+		}
+	}
 	return rc.Close()
 }
 
@@ -665,8 +678,7 @@ func (s *ClientSession) SimpleBind(ctx context.Context, dn string, password []by
 // nil error. Other LDAP result codes return an [*Error].
 //
 // Bind waits for all in-flight operations to complete and blocks new operations
-// until it finishes. Calling it from inside an active search loop on the same
-// session cannot complete.
+// until it finishes.
 func (s *ClientSession) Bind(ctx context.Context, req *BindRequest, opts ...RequestOption) (*BindResponse, error) {
 	if req == nil {
 		return nil, errors.New("ldap: nil bind request")

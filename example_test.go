@@ -2,9 +2,7 @@ package ldap_test
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
-	"net"
 
 	"codello.dev/ldap"
 	"codello.dev/ldap/filter"
@@ -54,24 +52,16 @@ func ExampleErrorf() {
 func ExampleClient() { //nolint:testableexamples // Demonstrates dialing an external LDAP server.
 	ctx := context.Background()
 
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", "ldap.example.com:389")
-	if err != nil {
-		panic(err)
+	tr := &ldap.Transport{
+		URL:    "ldap://ldap.example.com",
+		Dialer: &ldap.Dialer{StartTLS: true},
+		OnConnect: func(ctx context.Context, s *ldap.ClientSession) error {
+			return s.SimpleBind(ctx, "cn=app,dc=example,dc=com", []byte("secret"))
+		},
 	}
-	sess, err := ldap.NewClientSession(ctx, conn, nil)
-	if err != nil {
-		panic(err)
-	}
-	defer sess.Close()
+	defer tr.Close()
 
-	if err := sess.StartTLS(ctx, &tls.Config{ServerName: "ldap.example.com"}); err != nil {
-		panic(err)
-	}
-	if err := sess.SimpleBind(ctx, "cn=app,dc=example,dc=com", []byte("secret")); err != nil {
-		panic(err)
-	}
-
-	client := &ldap.Client{Transport: sess}
+	client := &ldap.Client{Transport: tr}
 	for entry, err := range client.Search(ctx, &ldap.SearchRequest{
 		BaseObject: "ou=users,dc=example,dc=com",
 		Scope:      ldap.ScopeWholeSubtree,
