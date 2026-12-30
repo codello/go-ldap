@@ -62,12 +62,18 @@ func ExampleClient() { //nolint:testableexamples // Demonstrates dialing an exte
 	defer tr.Close()
 
 	client := &ldap.Client{Transport: tr}
-	for entry, err := range client.Search(ctx, &ldap.SearchRequest{
+	search, err := client.Search(ctx, &ldap.SearchRequest{
 		BaseObject: "ou=users,dc=example,dc=com",
 		Scope:      ldap.ScopeWholeSubtree,
 		Filter:     &filter.Equal{Attribute: "uid", Value: []byte("alice")},
 		Attributes: []string{"cn", "mail"},
-	}).Entries() {
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer search.Close()
+
+	for entry, err := range search.Entries() {
 		if err != nil {
 			panic(err)
 		}

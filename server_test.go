@@ -33,8 +33,8 @@ func TestWriteResult(t *testing.T) {
 	ctrl := ldap.Control{Type: "1.2.3.4", Value: []byte("c")}
 
 	tests := map[string]struct {
-		op   ldap.Operation
-		want ldap.Response
+		op   ldap.ProtocolOp
+		want ldap.ResponseOp
 	}{
 		"Bind":     {&ldap.BindRequest{}, &ldap.BindResponse{Result: res}},
 		"Search":   {&ldap.SearchRequest{}, &ldap.SearchResultDone{Result: res}},
@@ -118,7 +118,7 @@ func TestServer_Contexts(t *testing.T) {
 			BaseContext: func(net.Listener) context.Context {
 				return context.WithValue(context.Background(), baseKey, "from-base")
 			},
-			SessionContext: func(ctx context.Context, s *ldap.Session) context.Context {
+			SessionContext: func(ctx context.Context, s *ldap.ServerSession) context.Context {
 				if ldap.SessionFromContext(ctx) != s {
 					t.Error("SessionFromContext mismatch in SessionContext")
 				}
@@ -160,8 +160,8 @@ func TestServer_Synchronous(t *testing.T) {
 
 	tests := map[string]struct {
 		synchronous func(ldap.Message) bool
-		firstOp     ldap.Operation
-		firstResp   ldap.Response
+		firstOp     ldap.ProtocolOp
+		firstResp   ldap.ResponseOp
 	}{
 		"BuiltInBind": {
 			firstOp:   &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
@@ -324,7 +324,7 @@ func TestServer_TLS(t *testing.T) {
 			sessCtxTLS := make(chan bool, 1)
 			handlerTLS := make(chan bool, 1)
 			srv := &ldap.Server{
-				SessionContext: func(ctx context.Context, s *ldap.Session) context.Context {
+				SessionContext: func(ctx context.Context, s *ldap.ServerSession) context.Context {
 					_, ok := s.TLSConnectionState()
 					sessCtxTLS <- ok
 					return ctx
@@ -355,7 +355,7 @@ func TestServer_TLS(t *testing.T) {
 			srv := &ldap.Server{
 				TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
 				ErrorLog:  logger,
-				SessionLimits: func(*ldap.Session) ldap.Limits {
+				SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 					return ldap.Limits{ReadTimeout: 5 * time.Second}
 				},
 			}
@@ -687,7 +687,7 @@ func TestLimits_ZeroSelectsDefault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv := &ldap.Server{
 			// Returning zero Limits must fall back to DefaultLimits (positive ReadTimeout).
-			SessionLimits: func(*ldap.Session) ldap.Limits { return ldap.Limits{} },
+			SessionLimits: func(*ldap.ServerSession) ldap.Limits { return ldap.Limits{} },
 		}
 		ln := startServer(t, srv)
 		raw := ln.dial(t)
@@ -719,7 +719,7 @@ func TestLimits_MaxMessageSize(t *testing.T) {
 			t.Parallel()
 
 			srv := &ldap.Server{
-				SessionLimits: func(*ldap.Session) ldap.Limits {
+				SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 					return ldap.Limits{MaxMessageSize: tc.limit}
 				},
 				Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, _ ldap.Message) {
@@ -749,7 +749,7 @@ func TestLimits_MaxPending(t *testing.T) {
 		started := make(chan ldap.MessageID, 4)
 		srv := &ldap.Server{
 			DisableProtocolDefaults: true,
-			SessionLimits: func(*ldap.Session) ldap.Limits {
+			SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 				return ldap.Limits{MaxPending: 1}
 			},
 			Handler: ldap.HandlerFunc(func(ctx context.Context, _ ldap.ResponseWriter, msg ldap.Message) {
@@ -788,7 +788,7 @@ func TestLimits_MaxPending(t *testing.T) {
 		started := make(chan struct{}, count)
 		release := make(chan struct{})
 		srv := &ldap.Server{
-			SessionLimits: func(*ldap.Session) ldap.Limits {
+			SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 				return ldap.Limits{MaxPending: -1}
 			},
 			Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, _ ldap.Message) {
@@ -819,7 +819,7 @@ func TestLimits_IdleTimeout(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			srv := &ldap.Server{
-				SessionLimits: func(*ldap.Session) ldap.Limits {
+				SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 					return ldap.Limits{IdleTimeout: 5 * time.Second}
 				},
 			}
@@ -835,7 +835,7 @@ func TestLimits_IdleTimeout(t *testing.T) {
 			release := make(chan struct{})
 
 			srv := &ldap.Server{
-				SessionLimits: func(*ldap.Session) ldap.Limits {
+				SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 					return ldap.Limits{IdleTimeout: 5 * time.Second}
 				},
 				Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, _ ldap.Message) {
@@ -870,7 +870,7 @@ func TestLimits_IdleTimeout(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			srv := &ldap.Server{
-				SessionLimits: func(*ldap.Session) ldap.Limits {
+				SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 					return ldap.Limits{IdleTimeout: -1}
 				},
 				Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, _ ldap.Message) {
@@ -892,7 +892,7 @@ func TestLimits_ReadTimeout(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			srv := &ldap.Server{
-				SessionLimits: func(*ldap.Session) ldap.Limits {
+				SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 					return ldap.Limits{
 						IdleTimeout: -1,
 						ReadTimeout: 5 * time.Second,
@@ -913,7 +913,7 @@ func TestLimits_ReadTimeout(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			srv := &ldap.Server{
-				SessionLimits: func(*ldap.Session) ldap.Limits {
+				SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 					return ldap.Limits{
 						IdleTimeout: -1,
 						ReadTimeout: -1,
@@ -952,7 +952,7 @@ func TestLimits_WriteTimeout(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			writeErrCh := make(chan error, 1)
 			srv := &ldap.Server{
-				SessionLimits: func(*ldap.Session) ldap.Limits {
+				SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 					return ldap.Limits{WriteTimeout: 5 * time.Second}
 				},
 				Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, _ ldap.Message) {
@@ -975,7 +975,7 @@ func TestLimits_WriteTimeout(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			writeErrCh := make(chan error, 1)
 			srv := &ldap.Server{
-				SessionLimits: func(*ldap.Session) ldap.Limits {
+				SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 					return ldap.Limits{WriteTimeout: -1}
 				},
 				Handler: ldap.HandlerFunc(func(_ context.Context, w ldap.ResponseWriter, _ ldap.Message) {
@@ -1142,7 +1142,7 @@ func TestResponseWriter_WriteResponse(t *testing.T) {
 	})
 }
 
-func TestSession_Abandon(t *testing.T) {
+func TestServerSession_Abandon(t *testing.T) {
 	t.Parallel()
 
 	t.Run("CancelsAndDropsWrite", func(t *testing.T) {
@@ -1242,7 +1242,7 @@ func TestSession_Abandon(t *testing.T) {
 	})
 }
 
-func TestSession_Cancel(t *testing.T) {
+func TestServerSession_Cancel(t *testing.T) {
 	t.Parallel()
 
 	assertResultCode := func(t *testing.T, err error, want ldap.ResultCode) {
@@ -1612,7 +1612,7 @@ func TestSession_Cancel(t *testing.T) {
 			expiredErrCh := make(chan error, 1)
 			timeoutErrCh := make(chan error, 1)
 			waitingCloseErrCh := make(chan error, 1)
-			sessCh := make(chan *ldap.Session, 1)
+			sessCh := make(chan *ldap.ServerSession, 1)
 
 			srv := &ldap.Server{
 				Handler: ldap.HandlerFunc(func(ctx context.Context, _ ldap.ResponseWriter, msg ldap.Message) {
@@ -1635,7 +1635,7 @@ func TestSession_Cancel(t *testing.T) {
 						waitingCloseErrCh <- sess.Cancel(context.WithoutCancel(ctx), 3)
 					}
 				}),
-				SessionContext: func(ctx context.Context, s *ldap.Session) context.Context {
+				SessionContext: func(ctx context.Context, s *ldap.ServerSession) context.Context {
 					sessCh <- s
 					return ctx
 				},
@@ -1716,7 +1716,7 @@ func TestSession_Cancel(t *testing.T) {
 	})
 }
 
-func TestSession_WaitHandlers(t *testing.T) {
+func TestServerSession_WaitHandlers(t *testing.T) {
 	t.Parallel()
 
 	t.Run("IdleReturnsNil", func(t *testing.T) {
@@ -1819,7 +1819,7 @@ func TestSession_WaitHandlers(t *testing.T) {
 			searchStarted := make(chan struct{})
 			releaseSearch := make(chan struct{})
 			waitErrCh := make(chan error, 1)
-			sessCh := make(chan *ldap.Session, 1)
+			sessCh := make(chan *ldap.ServerSession, 1)
 
 			srv := &ldap.Server{
 				DisableProtocolDefaults: true,
@@ -1853,7 +1853,7 @@ func TestSession_WaitHandlers(t *testing.T) {
 	})
 }
 
-func TestSession_Upgrade(t *testing.T) {
+func TestServerSession_Upgrade(t *testing.T) {
 	t.Parallel()
 
 	cert := mustSelfSignedCert(t)
@@ -1959,7 +1959,7 @@ func TestSession_Upgrade(t *testing.T) {
 			errCh := make(chan error, 1)
 			srv := &ldap.Server{
 				DisableProtocolDefaults: true,
-				SessionLimits: func(*ldap.Session) ldap.Limits {
+				SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 					return ldap.Limits{ReadTimeout: 5 * time.Second}
 				},
 				Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
@@ -2018,7 +2018,7 @@ func TestSession_Upgrade(t *testing.T) {
 	})
 }
 
-func TestSession_Notify(t *testing.T) {
+func TestServerSession_Notify(t *testing.T) {
 	t.Parallel()
 
 	srv := &ldap.Server{
@@ -2048,7 +2048,7 @@ func TestSession_Notify(t *testing.T) {
 	mustRead(t, c)
 }
 
-func TestSession_Disconnect(t *testing.T) {
+func TestServerSession_Disconnect(t *testing.T) {
 	t.Parallel()
 
 	postCloseErrs := make(chan [3]error, 1)
@@ -2079,7 +2079,7 @@ func TestSession_Disconnect(t *testing.T) {
 	}
 }
 
-func TestSession_Close(t *testing.T) {
+func TestServerSession_Close(t *testing.T) {
 	t.Parallel()
 
 	errs := make(chan [2]error, 1)
@@ -2101,7 +2101,7 @@ func TestSession_Close(t *testing.T) {
 	}
 }
 
-func TestSession_ProtocolErrors(t *testing.T) {
+func TestServerSession_ProtocolErrors(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string][]byte{

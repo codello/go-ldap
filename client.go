@@ -13,35 +13,68 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"codello.dev/asn1/ber"
 )
 
-// RoundTripper is an interface representing the ability to execute a single
-// LDAP request and stream its response messages in wire order.
-//
-// Implementations must be safe for concurrent use by multiple goroutines.
-type RoundTripper interface {
-	// RoundTrip executes req and returns a single-use iterator over the
-	// response messages in wire order. Work should start lazily when the
-	// iterator is consumed, and stopping iteration early abandons the request
-	// if possible.
+// Client-side errors returned by [Client] and [RoundTripper] implementations.
+var (
+	// ErrUnsupportedRequest indicates that a [RoundTripper] does not accept the
+	// requested operation (usually session-management requests such as
+	// [BindRequest], [UnbindRequest], [AbandonRequest], StartTLS, or Cancel).
+	ErrUnsupportedRequest = errors.New("ldap: unsupported request")
+
+	// ErrOperationClosed indicates that [Operation.Recv] was called after
+	// [Operation.Close] has already closed the operation.
+	ErrOperationClosed = errors.New("ldap: operation closed")
+)
+
+// Operation represents an active LDAP operation returned by
+// [RoundTripper.RoundTrip]. Implementations must be safe for concurrent use by
+// multiple goroutines.
+type Operation interface {
+	// Recv returns the next response message in wire order, or [io.EOF] after
+	// the final response.
 	//
-	// RoundTrip should not interpret LDAP result codes. In particular,
-	// RoundTrip must yield every received response message with a nil error,
-	// regardless of its [ResultCode]. A non-nil error should be reserved for
-	// failure to send the request or receive a response (such as transport,
-	// codec, session, or context errors). No further messages are yielded after
-	// an error or after the final response.
+	// Every received response message is returned with a nil error, regardless
+	// of its [ResultCode]. A non-nil error other than [io.EOF] always indicates
+	// a transport, codec, or state error.
+	Recv() (m Message, err error)
+
+	// Cancel sends a Cancel extended request (RFC 3909) and returns the cancel
+	// [Operation]. ctx applies to the cancel operation. Callers must call
+	// [Operation.Close] on the returned Operation.
+	//
+	// If the operation has already completed or been closed, Cancel returns an
+	// [*Error] with [ResultTooLate]. Closing the returned cancel Operation does
+	// not send an Abandon (RFC 3909).
+	Cancel(ctx context.Context, controls ...Control) (Operation, error)
+
+	// Close releases the operation and sends a best-effort Abandon if it is
+	// still active. Calling Close more than once has no effect and returns nil.
+	Close() error
+}
+
+// RoundTripper executes individual LDAP operations. Implementations must be
+// safe for concurrent use by multiple goroutines.
+//
+// Implementations may reject requests they do not support (such as
+// session-management requests) with [ErrUnsupportedRequest].
+type RoundTripper interface {
+	// RoundTrip sends req with controls and returns an [Operation] representing
+	// the active request. ctx applies to the whole operation (all responses).
+	// Callers must call [Operation.Close] on the returned Operation.
 	//
 	// RoundTrip should not modify req or controls. Callers should not modify
-	// req or controls until iteration completes.
-	RoundTrip(ctx context.Context, req Request, controls ...Control) iter.Seq2[Message, error]
+	// req or controls until the operation completes.
+	RoundTrip(ctx context.Context, req RequestOp, controls ...Control) (Operation, error)
 }
 
 // RoundTripperFunc adapts an ordinary function to the [RoundTripper] interface.
-type RoundTripperFunc func(ctx context.Context, req Request, controls ...Control) iter.Seq2[Message, error]
+type RoundTripperFunc func(ctx context.Context, req RequestOp, controls ...Control) (Operation, error)
 
 // RoundTrip calls f(ctx, req, controls...).
-func (f RoundTripperFunc) RoundTrip(ctx context.Context, req Request, controls ...Control) iter.Seq2[Message, error] {
+func (f RoundTripperFunc) RoundTrip(ctx context.Context, req RequestOp, controls ...Control) (Operation, error) {
 	return f(ctx, req, controls...)
 }
 
@@ -100,51 +133,58 @@ func buildRequestConfig(opts ...RequestOption) (requestConfig, error) {
 	return rc, nil
 }
 
+// controlsOperation wraps an [Operation] to capture final response controls.
+type controlsOperation struct {
+	Operation
+	dst *[]Control
+}
+
+// Recv implements [Operation].
+func (o *controlsOperation) Recv() (Message, error) {
+	msg, err := o.Operation.Recv()
+	if err == nil && isFinalResponse(msg.Op) {
+		*o.dst = msg.Controls
+	}
+	return msg, err
+}
+
 // Client executes typed LDAP operations over a [RoundTripper].
 type Client struct {
 	// Transport executes individual LDAP requests. It must be non-nil.
 	Transport RoundTripper
 }
 
-// Do sends req over [Client.Transport] with opts and yields its response
-// messages in wire order, following the [RoundTripper] contract.
-func (c *Client) Do(ctx context.Context, req Request, opts ...RequestOption) iter.Seq2[Message, error] {
-	return func(yield func(Message, error) bool) {
-		if c == nil || c.Transport == nil {
-			yield(Message{}, errors.New("ldap: nil transport"))
-			return
-		}
-		if req == nil {
-			yield(Message{}, errors.New("ldap: nil request"))
-			return
-		}
-		rc, err := buildRequestConfig(opts...)
-		if err != nil {
-			yield(Message{}, err)
-			return
-		}
-		for msg, err := range c.Transport.RoundTrip(ctx, req, rc.controls...) {
-			if err != nil {
-				yield(Message{}, err)
-				return
-			}
-			if rc.respControls != nil && isFinalResponse(msg.Op) {
-				*rc.respControls = msg.Controls
-			}
-			if !yield(msg, nil) {
-				return
-			}
-		}
+// Do sends req over [Client.Transport] with opts and returns the outstanding
+// [Operation]. Callers must close the returned Operation.
+func (c *Client) Do(ctx context.Context, req RequestOp, opts ...RequestOption) (Operation, error) {
+	if req == nil {
+		return nil, errors.New("ldap: nil request")
 	}
+	rc, err := buildRequestConfig(opts...)
+	if err != nil {
+		return nil, err
+	}
+	op, err := c.Transport.RoundTrip(ctx, req, rc.controls...)
+	if err != nil {
+		return nil, err
+	}
+	if rc.respControls != nil {
+		return &controlsOperation{Operation: op, dst: rc.respControls}, nil
+	}
+	return op, nil
 }
 
-// Search prepares a lazy search operation for req. No request is sent until
-// [Search.Collect], [Search.Entries], or [Search.Messages] is called.
-func (c *Client) Search(ctx context.Context, req *SearchRequest, opts ...RequestOption) *Search {
+// Search sends req and returns the running [*Search]. Callers must close the
+// returned [*Search].
+func (c *Client) Search(ctx context.Context, req *SearchRequest, opts ...RequestOption) (*Search, error) {
 	if req == nil {
-		return &Search{initErr: errors.New("ldap: nil search request")}
+		return nil, errors.New("ldap: nil search request")
 	}
-	return &Search{seq: c.Do(ctx, req, opts...)}
+	op, err := c.Do(ctx, req, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &Search{op: op}, nil
 }
 
 // Compare sends a [CompareRequest] and reports whether the assertion matched
@@ -177,10 +217,7 @@ func (c *Client) Add(ctx context.Context, req *AddRequest, opts ...RequestOption
 	if err != nil {
 		return err
 	}
-	if resp.Code != ResultSuccess {
-		return &Error{Result: resp.Result}
-	}
-	return nil
+	return resp.err()
 }
 
 // Modify sends a [ModifyRequest]. Non-success LDAP results return an [*Error].
@@ -192,10 +229,7 @@ func (c *Client) Modify(ctx context.Context, req *ModifyRequest, opts ...Request
 	if err != nil {
 		return err
 	}
-	if resp.Code != ResultSuccess {
-		return &Error{Result: resp.Result}
-	}
-	return nil
+	return resp.err()
 }
 
 // Del sends a [DelRequest]. Non-success LDAP results return an [*Error].
@@ -207,10 +241,7 @@ func (c *Client) Del(ctx context.Context, req *DelRequest, opts ...RequestOption
 	if err != nil {
 		return err
 	}
-	if resp.Code != ResultSuccess {
-		return &Error{Result: resp.Result}
-	}
-	return nil
+	return resp.err()
 }
 
 // ModifyDN sends a [ModifyDNRequest]. Non-success LDAP results return an
@@ -223,10 +254,7 @@ func (c *Client) ModifyDN(ctx context.Context, req *ModifyDNRequest, opts ...Req
 	if err != nil {
 		return err
 	}
-	if resp.Code != ResultSuccess {
-		return &Error{Result: resp.Result}
-	}
-	return nil
+	return resp.err()
 }
 
 // Extended sends an extended request and decodes the response into *Resp via
@@ -253,20 +281,20 @@ func (c *Client) Extended[Resp any, PResp interface {
 	return raw.Unmarshal[Resp, PResp]()
 }
 
-// Search executes and streams an LDAP search operation. Each Search may be
-// consumed once via [Search.Collect], [Search.Entries], or [Search.Messages].
+// Search streams results of an in-progress LDAP search operation. A Search may
+// be consumed only once via [Search.Collect] or [Search.Entries]. Cancel and
+// Close may be called concurrently with Entries or Collect.
 type Search struct {
-	seq     iter.Seq2[Message, error]
-	initErr error
-
+	op       Operation
 	used     bool
 	refs     []URI
 	controls []Control
 }
 
-// Collect runs the search and collects all [SearchResultEntry] values. If the
-// search fails partway through (for example, with [ResultSizeLimitExceeded]),
-// Collect returns the entries received so far alongside the error.
+// Collect drains the search, closes it, and returns all [SearchResultEntry]
+// values. If the search fails partway through (for example, with
+// [ResultSizeLimitExceeded]), Collect returns the entries received so far
+// alongside the error.
 func (s *Search) Collect() ([]*SearchResultEntry, error) {
 	var entries []*SearchResultEntry
 	for entry, err := range s.Entries() {
@@ -278,13 +306,25 @@ func (s *Search) Collect() ([]*SearchResultEntry, error) {
 	return entries, nil
 }
 
-// Entries runs the search and yields each [SearchResultEntry]. Search
-// references and final response controls are recorded in [Search.References]
-// and [Search.Controls]. A non-success [SearchResultDone] yields an [*Error]
-// and terminates the search. Breaking out of the loop abandons the search.
+// Entries yields each [SearchResultEntry] and closes the search when the loop
+// ends. Search references and final response controls are recorded in
+// [Search.References] and [Search.Controls]. A non-success [SearchResultDone]
+// yields an [*Error] and terminates the search.
 func (s *Search) Entries() iter.Seq2[*SearchResultEntry, error] {
 	return func(yield func(*SearchResultEntry, error) bool) {
-		for msg, err := range s.Messages() {
+		if s.used {
+			yield(nil, errors.New("ldap: search already consumed"))
+			return
+		}
+		s.used = true
+		defer s.Close()
+
+		for {
+			msg, err := s.op.Recv()
+			if errors.Is(err, io.EOF) {
+				yield(nil, errors.New("ldap: incomplete search response"))
+				return
+			}
 			if err != nil {
 				yield(nil, err)
 				return
@@ -294,8 +334,11 @@ func (s *Search) Entries() iter.Seq2[*SearchResultEntry, error] {
 				if !yield(op, nil) {
 					return
 				}
-			case *SearchResultReference, *IntermediateResponse:
+			case *SearchResultReference:
+				s.refs = append(s.refs, op.URIs...)
+			case *IntermediateResponse:
 			case *SearchResultDone:
+				s.controls = msg.Controls
 				if op.Code != ResultSuccess {
 					yield(nil, &Error{Result: op.Result})
 				}
@@ -305,39 +348,36 @@ func (s *Search) Entries() iter.Seq2[*SearchResultEntry, error] {
 				return
 			}
 		}
-		yield(nil, errors.New("ldap: incomplete search response"))
 	}
 }
 
-// Messages runs the search and yields every incoming [Message] in wire order.
-// Breaking out of the loop abandons the search.
-func (s *Search) Messages() iter.Seq2[Message, error] {
-	return func(yield func(Message, error) bool) {
-		if s.used {
-			yield(Message{}, errors.New("ldap: search already consumed"))
-			return
-		}
-		s.used = true
-		if s.initErr != nil {
-			yield(Message{}, s.initErr)
-			return
-		}
-		for msg, err := range s.seq {
-			if err != nil {
-				yield(Message{}, err)
-				return
-			}
-			switch op := msg.Op.(type) {
-			case *SearchResultReference:
-				s.refs = append(s.refs, op.URIs...)
-			case *SearchResultDone:
-				s.controls = msg.Controls
-			}
-			if !yield(msg, nil) {
-				return
-			}
-		}
+// Cancel asks the server to cancel the search (RFC 3909) and waits for the
+// cancel response. It returns nil on [ResultSuccess] or an [*Error] if the
+// server refuses. The final response of the search is still delivered by
+// [Search.Entries] or [Search.Collect].
+func (s *Search) Cancel(ctx context.Context, opts ...RequestOption) error {
+	rc, err := buildRequestConfig(opts...)
+	if err != nil {
+		return err
 	}
+	op, err := s.op.Cancel(ctx, rc.controls...)
+	if err != nil {
+		return err
+	}
+	if rc.respControls != nil {
+		op = &controlsOperation{Operation: op, dst: rc.respControls}
+	}
+	resp, err := doSingle[*ExtendedResponse](op, nil)
+	if err != nil {
+		return err
+	}
+	return resp.err()
+}
+
+// Close closes the search and abandons it if it is still active. Calling Close
+// more than once has no effect and returns nil.
+func (s *Search) Close() error {
+	return s.op.Close()
 }
 
 // References returns all referral URIs received in [SearchResultReference]
@@ -352,11 +392,19 @@ func (s *Search) Controls() []Control {
 	return s.controls
 }
 
-// doSingle reads a single response from seq and asserts it to Resp. Any
-// [IntermediateResponse] messages are skipped.
-func doSingle[Resp Response](seq iter.Seq2[Message, error]) (Resp, error) {
+// doSingle reads a single response of type Resp from op, skipping any
+// [IntermediateResponse] messages, and closes op.
+func doSingle[Resp ResponseOp](op Operation, err error) (Resp, error) {
 	var zero Resp
-	for msg, err := range seq {
+	if err != nil {
+		return zero, err
+	}
+	defer op.Close()
+	for {
+		msg, err := op.Recv()
+		if errors.Is(err, io.EOF) {
+			return zero, errors.New("ldap: missing response")
+		}
 		if err != nil {
 			return zero, err
 		}
@@ -369,7 +417,6 @@ func doSingle[Resp Response](seq iter.Seq2[Message, error]) (Resp, error) {
 		}
 		return resp, nil
 	}
-	return zero, errors.New("ldap: missing response")
 }
 
 // ErrTransportClosed is returned by [Transport] methods after [Transport.Close]
@@ -416,7 +463,7 @@ type Transport struct {
 	mu        sync.Mutex
 	closed    bool
 	sess      *ClientSession
-	inFlight  int
+	acquiring int
 	idleTimer *time.Timer
 	dialing   *transportDial
 }
@@ -424,48 +471,36 @@ type Transport struct {
 // RoundTrip implements [RoundTripper].
 //
 // [*BindRequest], [*UnbindRequest], [*AbandonRequest], StartTLS, and Cancel
-// [*ExtendedRequest] are rejected because they target or mutate a specific
-// session. Use [Transport.OnConnect] to initialize sessions instead.
-func (t *Transport) RoundTrip(ctx context.Context, req Request, controls ...Control) iter.Seq2[Message, error] {
-	return func(yield func(Message, error) bool) {
-		if req == nil {
-			yield(Message{}, errors.New("ldap: nil request"))
-			return
-		}
-		switch op := req.(type) {
-		case *BindRequest:
-			yield(Message{}, errors.New("ldap: BindRequest is not supported on Transport; use OnConnect or Dialer"))
-			return
-		case *UnbindRequest:
-			yield(Message{}, errors.New("ldap: UnbindRequest is not supported on Transport; use Transport.Close"))
-			return
-		case *AbandonRequest:
-			yield(Message{}, errors.New("ldap: AbandonRequest is not supported on Transport; cancel ctx or stop iterating"))
-			return
-		case *ExtendedRequest:
-			switch op.Name {
-			case OIDStartTLS:
-				yield(Message{}, errors.New("ldap: StartTLS is not supported on Transport; use Dialer.StartTLS"))
-				return
-			case OIDCancel:
-				yield(Message{}, errors.New("ldap: Cancel is not supported on Transport; cancel ctx or stop iterating"))
-				return
-			}
-		}
-
-		sess, err := t.acquire(ctx)
-		if err != nil {
-			yield(Message{}, err)
-			return
-		}
-		defer t.release(sess)
-
-		for msg, err := range sess.RoundTrip(ctx, req, controls...) {
-			if !yield(msg, err) {
-				return
-			}
+// [*ExtendedRequest] are rejected with [ErrUnsupportedRequest] because they
+// target or mutate a specific session. Use [Transport.OnConnect],
+// [Dialer.StartTLS], [Operation.Cancel], [Operation.Close], and
+// [Transport.Close] instead.
+func (t *Transport) RoundTrip(ctx context.Context, req RequestOp, controls ...Control) (Operation, error) {
+	if req == nil {
+		return nil, errors.New("ldap: nil request")
+	}
+	switch op := req.(type) {
+	case *BindRequest:
+		return nil, fmt.Errorf("%w: BindRequest is not supported on Transport; use OnConnect or Dialer", ErrUnsupportedRequest)
+	case *UnbindRequest:
+		return nil, fmt.Errorf("%w: UnbindRequest is not supported on Transport; use Transport.Close", ErrUnsupportedRequest)
+	case *AbandonRequest:
+		return nil, fmt.Errorf("%w: AbandonRequest is not supported on Transport; use Operation.Close", ErrUnsupportedRequest)
+	case *ExtendedRequest:
+		switch op.Name {
+		case OIDStartTLS:
+			return nil, fmt.Errorf("%w: StartTLS is not supported on Transport; use Dialer.StartTLS", ErrUnsupportedRequest)
+		case OIDCancel:
+			return nil, fmt.Errorf("%w: Cancel is not supported on Transport; use Operation.Cancel", ErrUnsupportedRequest)
 		}
 	}
+
+	sess, err := t.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer t.releaseAcquire(sess)
+	return sess.RoundTrip(ctx, req, controls...)
 }
 
 // Close closes the managed session, cancels any in-flight dial, and causes
@@ -480,7 +515,7 @@ func (t *Transport) Close() error {
 	t.closed = true
 	sess := t.sess
 	t.sess = nil
-	t.inFlight = 0
+	t.acquiring = 0
 	t.updateIdleTimerLocked()
 	dialing := t.dialing
 	t.dialing = nil
@@ -495,9 +530,9 @@ func (t *Transport) Close() error {
 	return nil
 }
 
-// acquire returns the live managed session with one reserved in-flight slot. If
-// no live session exists, acquire dials a new session. Callers must pair a
-// successful acquire with [Transport.release].
+// acquire returns the live managed session or dials a new one if none exists.
+// Callers must pair a successful acquire with [Transport.releaseAcquire] or
+// [Transport.releaseAcquireLocked].
 func (t *Transport) acquire(ctx context.Context) (*ClientSession, error) {
 	t.mu.Lock()
 	if t.closed {
@@ -511,14 +546,14 @@ func (t *Transport) acquire(ctx context.Context) (*ClientSession, error) {
 	if t.sess != nil {
 		if t.sess.Context().Err() == nil {
 			sess := t.sess
-			t.inFlight++
+			t.acquiring++
 			t.updateIdleTimerLocked()
 			t.mu.Unlock()
 			return sess, nil
 		}
 		// Previous session already closed; drop it before dialing.
 		t.sess = nil
-		t.inFlight = 0
+		t.acquiring = 0
 		t.updateIdleTimerLocked()
 	}
 
@@ -543,7 +578,7 @@ func (t *Transport) acquire(ctx context.Context) (*ClientSession, error) {
 	case <-ctx.Done():
 		t.mu.Lock()
 		if call.sess != nil {
-			t.releaseLocked(call.sess)
+			t.releaseAcquireLocked(call.sess)
 		} else {
 			call.waiters--
 			if call.waiters == 0 && t.dialing == call {
@@ -561,9 +596,16 @@ func (t *Transport) acquire(ctx context.Context) (*ClientSession, error) {
 func (t *Transport) runDial(call *transportDial) {
 	defer call.cancel()
 
-	dialer := t.Dialer
-	if dialer == nil {
-		dialer = &Dialer{}
+	var dialer Dialer
+	if t.Dialer != nil {
+		dialer = *t.Dialer
+	}
+	userOnIdle := dialer.OnIdle
+	dialer.OnIdle = func(sess *ClientSession) {
+		t.onSessionIdle(sess)
+		if userOnIdle != nil {
+			userOnIdle(sess)
+		}
 	}
 	sess, err := dialer.Dial(call.ctx, t.URL)
 	if err == nil && t.OnConnect != nil {
@@ -590,7 +632,7 @@ func (t *Transport) runDial(call *transportDial) {
 		call.err = call.ctx.Err()
 	default:
 		t.sess = sess
-		t.inFlight = call.waiters
+		t.acquiring = call.waiters
 		call.waiters = 0
 		call.sess = sess
 		t.updateIdleTimerLocked()
@@ -603,18 +645,29 @@ func (t *Transport) runDial(call *transportDial) {
 	close(call.done)
 }
 
-// release decrements the in-flight count for sess and updates the idle timer.
-func (t *Transport) release(sess *ClientSession) {
+// releaseAcquire untracks sess in t, indicating that it has been passed on to
+// a [ClientSession].
+func (t *Transport) releaseAcquire(sess *ClientSession) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.releaseLocked(sess)
+	t.releaseAcquireLocked(sess)
 }
 
-func (t *Transport) releaseLocked(sess *ClientSession) {
-	if t.sess != sess || t.inFlight == 0 {
+func (t *Transport) releaseAcquireLocked(sess *ClientSession) {
+	if t.sess != sess || t.acquiring == 0 {
 		return
 	}
-	t.inFlight--
+	t.acquiring--
+	t.updateIdleTimerLocked()
+}
+
+// onSessionIdle notifies t that the active session has entered the idle state.
+func (t *Transport) onSessionIdle(sess *ClientSession) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.sess != sess {
+		return
+	}
 	t.updateIdleTimerLocked()
 }
 
@@ -625,11 +678,8 @@ func (t *Transport) updateIdleTimerLocked() {
 		t.idleTimer.Stop()
 		t.idleTimer = nil
 	}
-	timeout := t.IdleTimeout
-	if timeout == 0 {
-		timeout = defaultTransportIdleTimeout
-	}
-	if timeout < 0 || t.closed || t.sess == nil || t.inFlight != 0 {
+	timeout := cmp.Or(t.IdleTimeout, defaultTransportIdleTimeout)
+	if timeout < 0 || t.closed || t.sess == nil || t.acquiring != 0 || t.sess.Context().Err() != nil || !t.sess.IsIdle() {
 		return
 	}
 	var timer *time.Timer
@@ -640,6 +690,11 @@ func (t *Transport) updateIdleTimerLocked() {
 			return
 		}
 		sess := t.sess
+		if t.acquiring != 0 || sess == nil || !sess.IsIdle() {
+			t.idleTimer = nil
+			t.mu.Unlock()
+			return
+		}
 		t.sess = nil
 		t.idleTimer = nil
 		t.mu.Unlock()
@@ -800,34 +855,28 @@ const (
 	defaultUnbindWriteTimeout            = 250 * time.Millisecond
 )
 
-// clientRequest owns the lifecycle and response buffer of a single in-flight
-// request on a [ClientSession].
-type clientRequest struct {
-	sess      *ClientSession
-	id        MessageID
-	isBind    bool
-	completed bool
+// operation owns the response buffer of a single multiplexed request on a
+// [ClientSession] and implements [Operation].
+type operation struct {
+	sess     *ClientSession
+	id       MessageID
+	ctx      context.Context //nolint:containedctx // Operation bounds Recv by the RoundTrip context.
+	isCancel bool
 
-	mu     sync.Mutex
-	queue  []Message
-	head   int
-	closed bool
-	done   bool
-	notify chan struct{}
-
-	// If non-nil, push blocks after the final response until close closes resume.
-	resume chan struct{}
+	// Guarded by sess.mu.
+	cond  contextCond
+	queue []Message
+	head  int
+	err   error
 }
 
-// push appends msg to the request queue. If r was configured to block on
-// completion and msg is the final response, push waits until close is called or
-// the session closes. It returns false if the session closed while waiting.
-func (r *clientRequest) push(msg Message) bool {
-	final := isFinalResponse(msg.Op)
-	r.mu.Lock()
-	if r.done || r.closed {
-		r.mu.Unlock()
-		return true
+// pushLocked appends msg to r's queue while the caller holds r.sess.mu.
+func (r *operation) pushLocked(msg Message, final bool) {
+	if r.err != nil {
+		return
+	}
+	if final {
+		r.err = io.EOF
 	}
 	if r.head > 0 && len(r.queue) == cap(r.queue) && r.head >= len(r.queue)/2 {
 		n := copy(r.queue, r.queue[r.head:])
@@ -836,103 +885,74 @@ func (r *clientRequest) push(msg Message) bool {
 		r.head = 0
 	}
 	r.queue = append(r.queue, msg)
-	if final {
-		r.closed = true
-	}
-	r.mu.Unlock()
-
-	select {
-	case r.notify <- struct{}{}:
-	default:
-	}
-
-	if final && r.resume != nil {
-		select {
-		case <-r.resume:
-			return true
-		case <-r.sess.ctx.Done():
-			return false
-		}
-	}
-	return true
+	r.cond.broadcast()
 }
 
-// pull returns the next buffered message and reports whether it is the final
-// message. If no message is available, pull waits until one arrives or ctx or
-// the session closes. If the session closes, queued messages are returned
-// before returning the session close error.
-func (r *clientRequest) pull(ctx context.Context) (msg Message, final bool, err error) {
-	sessionClosed := false
+// Recv implements [Operation].
+func (r *operation) Recv() (Message, error) {
+	s := r.sess
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for {
-		if err := ctx.Err(); err != nil {
-			return Message{}, false, err
+		if r.err == ErrOperationClosed {
+			return Message{}, ErrOperationClosed
 		}
-
-		r.mu.Lock()
+		if r.err != nil && r.head == len(r.queue) {
+			return Message{}, r.err
+		}
+		if err := r.ctx.Err(); err != nil {
+			return Message{}, err
+		}
 		if r.head < len(r.queue) {
-			msg = r.queue[r.head]
+			msg := r.queue[r.head]
 			r.queue[r.head] = Message{}
 			r.head++
 			if r.head == len(r.queue) {
 				r.queue = r.queue[:0]
 				r.head = 0
-				final = r.closed
 			}
-			r.mu.Unlock()
-			if final {
-				r.completed = true
-			}
-			return msg, final, nil
+			return msg, nil
 		}
-		r.mu.Unlock()
-
-		if sessionClosed {
-			return Message{}, false, r.sess.closeError()
+		if err := s.closeError(); err != nil {
+			return Message{}, err
 		}
-
-		select {
-		case <-r.notify:
-		case <-ctx.Done():
-			return Message{}, false, ctx.Err()
-		case <-r.sess.ctx.Done():
-			// Drain messages queued before session close
-			sessionClosed = true
-		}
+		_ = r.cond.waitContext(r.ctx, s.ctx)
 	}
 }
 
-// close unregisters r from the session, releases buffered messages, and sends a
-// best-effort [AbandonRequest] if r has not completed yet. If r is a Bind
-// request, the session is closed.
-func (r *clientRequest) close() {
+// Cancel implements [Operation].
+func (r *operation) Cancel(ctx context.Context, controls ...Control) (Operation, error) {
+	return r.sess.cancel(ctx, r, controls)
+}
+
+// Close implements [Operation].
+func (r *operation) Close() error {
 	s := r.sess
 	s.mu.Lock()
-	delete(s.inflight, r.id)
-	s.mu.Unlock()
-
-	if r.resume != nil {
-		defer close(r.resume)
-	}
-	if r.completed {
-		return
-	}
-
-	r.mu.Lock()
-	finalSeen := r.closed
-	r.done = true
+	r.err = ErrOperationClosed
 	r.queue = nil
 	r.head = 0
-	r.mu.Unlock()
+	r.cond.broadcast()
+	s.mu.Unlock()
 
-	if r.isBind {
-		// A canceled Bind leaves session authentication state unknown.
-		_ = s.terminate(errors.New("ldap: bind interrupted"))
-	} else if !finalSeen && r.resume == nil {
-		// Send Abandon before opMu.rUnlock runs so a waiting Bind or
-		// StartTLS cannot write ahead of the Abandon.
-		s.sendAbandon(r.id)
-	}
+	s.abandon(r)
+	return nil
 }
+
+// inflightOperation tracks an in-flight [operation] on a [ClientSession].
+type inflightOperation struct {
+	op        *operation
+	cleanup   func() bool // optional teardown run when removed from inflight
+	pauseRead bool        // pauses readLoop after delivering a response
+}
+
+type exclusiveState uint8
+
+const (
+	exclusiveNone exclusiveState = iota
+	exclusiveActive
+	exclusivePaused
+)
 
 // ClientSessionConfig configures a [ClientSession]. The zero value uses default
 // settings.
@@ -946,6 +966,10 @@ type ClientSessionConfig struct {
 	// 0) other than Notice of Disconnection. It may be called concurrently on
 	// its own goroutine.
 	OnNotification func(resp *ExtendedResponse, controls []Control)
+
+	// OnIdle optionally runs when the session has no remaining active
+	// operations. It may be called on its own goroutine.
+	OnIdle func(s *ClientSession)
 }
 
 // ClientSession is a single multiplexed LDAP v3 session over a [net.Conn].
@@ -955,18 +979,20 @@ type ClientSession struct {
 	localAddr      net.Addr
 	remoteAddr     net.Addr
 	onNotification func(resp *ExtendedResponse, controls []Control)
+	onIdle         func(s *ClientSession)
 	ctx            context.Context //nolint:containedctx // ClientSession owns its lifecycle context.
-	cancel         context.CancelCauseFunc
+	cancelCtx      context.CancelCauseFunc
 
-	// Lock ordering: opMu (logical) -> writeMu -> mu.
-	opMu    contextRWLock // guards exclusive Bind/StartTLS requests
-	writeMu contextLock   // guards writes and upgrades
-	conn    Conn          // writes guarded by writeMu
+	// Lock ordering: writeMu -> mu.
+	writeMu contextLock // guards writes and upgrades
+	conn    Conn        // writes guarded by writeMu
 
-	mu       sync.Mutex
-	tlsState *tls.ConnectionState
-	nextID   MessageID
-	inflight map[MessageID]*clientRequest
+	mu        sync.Mutex
+	cond      contextCond
+	tlsState  *tls.ConnectionState
+	nextID    MessageID
+	inflight  map[MessageID]inflightOperation
+	exclusive exclusiveState
 }
 
 // NewClientSession initializes a [ClientSession] over conn. If conn implements
@@ -1002,16 +1028,18 @@ func NewClientSession(ctx context.Context, conn net.Conn, cfg *ClientSessionConf
 		localAddr:  conn.LocalAddr(),
 		remoteAddr: conn.RemoteAddr(),
 		ctx:        sctx,
-		cancel:     cancel,
+		cancelCtx:  cancel,
 		writeMu:    newContextLock(),
 		tlsState:   tlsState,
 		nextID:     1,
-		inflight:   make(map[MessageID]*clientRequest),
+		inflight:   make(map[MessageID]inflightOperation),
 	}
+	s.cond = contextCond{L: &s.mu}
 	s.conn.reset(conn)
 	if cfg != nil {
 		s.conn.MaxMessageSize = cfg.MaxMessageSize
 		s.onNotification = cfg.OnNotification
+		s.onIdle = cfg.OnIdle
 	}
 	go s.readLoop()
 	return s, nil
@@ -1044,9 +1072,25 @@ func (s *ClientSession) Context() context.Context {
 	return s.ctx
 }
 
+// IsIdle reports whether s currently has no active operations.
+func (s *ClientSession) IsIdle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.inflight) == 0 && s.exclusive == exclusiveNone
+}
+
 // readLoop reads LDAP messages from s.conn and dispatches them to in-flight
-// requests or unsolicited notification handling.
+// operations or unsolicited notification handling.
 func (s *ClientSession) readLoop() {
+	defer func() {
+		// drain remaining in-flight operations on session close
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, req := range s.inflight {
+			s.releaseOperationLocked(req.op)
+		}
+	}()
+
 	for {
 		msg, err := s.conn.ReadMessage()
 		if err != nil {
@@ -1076,15 +1120,22 @@ func (s *ClientSession) readLoop() {
 
 		s.mu.Lock()
 		req := s.inflight[msg.ID]
-		s.mu.Unlock()
-
-		if req == nil {
+		if req.op == nil {
+			s.mu.Unlock()
 			continue
 		}
-
-		if !req.push(msg) {
-			return
+		final := isFinalResponse(msg.Op)
+		req.op.pushLocked(msg, final)
+		if final {
+			s.releaseOperationLocked(req.op)
 		}
+		if req.pauseRead {
+			s.exclusive = exclusivePaused
+			for s.exclusive == exclusivePaused {
+				s.cond.wait()
+			}
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -1097,7 +1148,7 @@ func (s *ClientSession) terminate(err error) error {
 		s.mu.Unlock()
 		return existing
 	}
-	s.cancel(err)
+	s.cancelCtx(err)
 	rc := s.conn.NetConn()
 	s.mu.Unlock()
 
@@ -1126,7 +1177,7 @@ func (s *ClientSession) Close() error {
 		return nil
 	default:
 	}
-	s.cancel(ErrSessionClosed)
+	s.cancelCtx(ErrSessionClosed)
 	rc := s.conn.NetConn()
 	id, idErr := s.allocIDLocked()
 	s.mu.Unlock()
@@ -1150,165 +1201,41 @@ func (s *ClientSession) Close() error {
 	return rc.Close()
 }
 
-// RoundTrip implements [RoundTripper].
-//
-// The following requests have special behavior:
-//   - A [*BindRequest] waits for all in-flight operations to complete and
-//     blocks new operations until the bind finishes (RFC 4511, section 4.2.1).
-//   - An [*AbandonRequest] produces no response.
-//   - An [*UnbindRequest] is written, closes the session, and produces no
-//     response.
-//   - Passing a StartTLS [*ExtendedRequest] returns an error. Callers must use
-//     [ClientSession.StartTLS] instead.
-func (s *ClientSession) RoundTrip(ctx context.Context, req Request, controls ...Control) iter.Seq2[Message, error] {
-	return func(yield func(Message, error) bool) {
-		if req == nil {
-			yield(Message{}, errors.New("ldap: nil request"))
-			return
-		}
-		if extReq, ok := req.(*ExtendedRequest); ok && extReq.Name == OIDStartTLS {
-			yield(Message{}, errors.New("ldap: use ClientSession.StartTLS for StartTLS"))
-			return
-		}
-		if _, ok := req.(*UnbindRequest); ok {
-			s.roundTripUnbind(ctx, controls, yield)
-			return
-		}
-		if aReq, ok := req.(*AbandonRequest); ok {
-			s.roundTripAbandon(ctx, aReq, controls, yield)
-			return
-		}
-
-		_, isBind := req.(*BindRequest)
-		if isBind {
-			if err := s.opMu.lock(ctx, s.ctx); err != nil {
-				yield(Message{}, err)
-				return
-			}
-			defer s.opMu.unlock()
-		} else {
-			if err := s.opMu.rLock(ctx, s.ctx); err != nil {
-				yield(Message{}, err)
-				return
-			}
-			defer s.opMu.rUnlock()
-		}
-
-		creq, err := s.sendRequest(ctx, req, controls, false)
-		if err != nil {
-			yield(Message{}, err)
-			return
-		}
-		defer creq.close() //nolint:contextcheck // Abandon runs after ctx may be canceled, bounded by the session context.
-
-		for {
-			msg, final, err := creq.pull(ctx)
-			if err != nil {
-				yield(Message{}, err)
-				return
-			}
-			if !yield(msg, nil) || final {
-				return
-			}
-		}
-	}
-}
-
-// roundTripUnbind sends an [UnbindRequest] with optional controls and closes s.
-func (s *ClientSession) roundTripUnbind(ctx context.Context, controls []Control, yield func(Message, error) bool) {
-	s.mu.Lock()
-	if err := s.closeError(); err != nil {
-		s.mu.Unlock()
-		yield(Message{}, err)
-		return
-	}
+// allocOperationLocked creates a new in-flight operation. Callers must hold
+// s.mu. The returned operation must be released with releaseOperationLocked
+// when all of its responses have been received.
+func (s *ClientSession) allocOperationLocked(ctx context.Context) (*operation, error) {
 	id, err := s.allocIDLocked()
 	if err != nil {
-		s.mu.Unlock()
-		yield(Message{}, err)
-		return
-	}
-	s.mu.Unlock()
-	err = s.writeMessage(ctx, Message{ID: id, Op: &UnbindRequest{}, Controls: controls})
-	_ = s.terminate(ErrSessionClosed)
-	if err != nil {
-		yield(Message{}, err)
-	}
-}
-
-// roundTripAbandon writes an [AbandonRequest] and expects no response.
-func (s *ClientSession) roundTripAbandon(ctx context.Context, req *AbandonRequest, controls []Control, yield func(Message, error) bool) {
-	if err := s.opMu.rLock(ctx, s.ctx); err != nil {
-		yield(Message{}, err)
-		return
-	}
-	defer s.opMu.rUnlock()
-
-	s.mu.Lock()
-	if err := s.closeError(); err != nil {
-		s.mu.Unlock()
-		yield(Message{}, err)
-		return
-	}
-	id, err := s.allocIDLocked()
-	s.mu.Unlock()
-	if err != nil {
-		yield(Message{}, err)
-		return
-	}
-
-	if err := s.writeMessage(ctx, Message{ID: id, Op: req, Controls: controls}); err != nil {
-		yield(Message{}, err)
-	}
-}
-
-// sendRequest registers a [clientRequest] in s.inflight, writes op with
-// controls, and returns the request handle. Callers must call close on the
-// returned request.
-func (s *ClientSession) sendRequest(ctx context.Context, op Request, controls []Control, pause bool) (*clientRequest, error) {
-	s.mu.Lock()
-	if err := s.closeError(); err != nil {
-		s.mu.Unlock()
 		return nil, err
 	}
-	id, err := s.allocIDLocked()
-	if err != nil {
-		s.mu.Unlock()
-		return nil, err
+	op := &operation{
+		sess: s,
+		id:   id,
+		ctx:  ctx,
+		cond: contextCond{L: &s.mu},
 	}
-	_, isBind := op.(*BindRequest)
-	req := &clientRequest{
-		sess:   s,
-		id:     id,
-		isBind: isBind,
-		notify: make(chan struct{}, 1),
-	}
-	if pause {
-		req.resume = make(chan struct{})
-	}
-	s.inflight[id] = req
-	s.mu.Unlock()
+	s.inflight[id] = inflightOperation{op: op}
+	return op, nil
+}
 
-	if err := s.writeMessage(ctx, Message{
-		ID:       id,
-		Op:       op,
-		Controls: controls,
-	}); err != nil {
-		s.mu.Lock()
-		delete(s.inflight, id)
-		s.mu.Unlock()
-
-		req.mu.Lock()
-		req.done = true
-		req.queue = nil
-		req.head = 0
-		req.mu.Unlock()
-		if req.resume != nil {
-			close(req.resume)
+// releaseOperationLocked removes op from s.inflight, runs its cleanup hook, and
+// notifies waiters if no in-flight operations remain. Callers must hold s.mu.
+func (s *ClientSession) releaseOperationLocked(op *operation) {
+	req := s.inflight[op.id]
+	if req.op != op {
+		return
+	}
+	delete(s.inflight, op.id)
+	if req.cleanup != nil {
+		req.cleanup()
+	}
+	if len(s.inflight) == 0 {
+		s.cond.broadcast()
+		if s.exclusive == exclusiveNone && s.onIdle != nil {
+			go s.onIdle(s)
 		}
-		return nil, err
 	}
-	return req, nil
 }
 
 // allocIDLocked allocates the next unused message ID in [1, maxMessageID].
@@ -1330,6 +1257,248 @@ func (s *ClientSession) allocIDLocked() (MessageID, error) {
 	}
 }
 
+// RoundTrip implements [RoundTripper].
+//
+// The following requests are not supported:
+//   - [*BindRequest]: Use [ClientSession.Bind] instead.
+//   - [*AbandonRequest]: Use [Operation.Close] instead.
+//   - Cancel [*ExtendedRequest]: Use [Operation.Cancel] instead.
+//   - [*UnbindRequest]: Use [ClientSession.Close] instead.
+//   - StartTLS [*ExtendedRequest]: Use [ClientSession.StartTLS] instead.
+func (s *ClientSession) RoundTrip(ctx context.Context, req RequestOp, controls ...Control) (Operation, error) {
+	if req == nil {
+		return nil, errors.New("ldap: nil request")
+	}
+	switch op := req.(type) {
+	case *BindRequest:
+		return nil, fmt.Errorf("%w: BindRequest is not supported on ClientSession; use ClientSession.Bind", ErrUnsupportedRequest)
+	case *UnbindRequest:
+		return nil, fmt.Errorf("%w: UnbindRequest is not supported on ClientSession; use ClientSession.Close", ErrUnsupportedRequest)
+	case *AbandonRequest:
+		return nil, fmt.Errorf("%w: AbandonRequest is not supported on ClientSession; use Operation.Close", ErrUnsupportedRequest)
+	case *ExtendedRequest:
+		switch op.Name {
+		case OIDStartTLS:
+			return nil, fmt.Errorf("%w: StartTLS is not supported on ClientSession; use ClientSession.StartTLS", ErrUnsupportedRequest)
+		case OIDCancel:
+			return nil, fmt.Errorf("%w: Cancel is not supported on ClientSession; use Operation.Cancel", ErrUnsupportedRequest)
+		}
+	}
+
+	s.mu.Lock()
+	if err := s.waitExclusiveDoneLocked(ctx); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	op, err := s.allocOperationLocked(ctx)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.writeMessage(ctx, Message{
+		ID:       op.id,
+		Op:       req,
+		Controls: controls,
+	}); err != nil {
+		s.mu.Lock()
+		s.releaseOperationLocked(op)
+		s.mu.Unlock()
+		return nil, err
+	}
+	if ctx.Done() != nil {
+		s.mu.Lock()
+		if req := s.inflight[op.id]; req.op == op {
+			// Automatically abandon if ctx expires before the final response
+			// arrives.
+			req.cleanup = context.AfterFunc(ctx, func() { s.abandon(op) }) //nolint:contextcheck // Abandon runs after ctx is canceled, bounded by the session context.
+			s.inflight[op.id] = req
+		}
+		s.mu.Unlock()
+	}
+	return op, nil
+}
+
+// roundTripExclusive writes req and blocks until it has received the matching
+// response. The caller must hold exclusive session access.
+//
+// If pauseRead is true, readLoop pauses after delivering the response until
+// unlockExclusive runs. If ctx expires after req is written, roundTripExclusive
+// closes the session.
+func (s *ClientSession) roundTripExclusive(ctx context.Context, req RequestOp, controls []Control, pauseRead bool) (Message, error) {
+	s.mu.Lock()
+	if err := s.closeError(); err != nil {
+		s.mu.Unlock()
+		return Message{}, err
+	}
+	op, err := s.allocOperationLocked(ctx)
+	if err != nil {
+		s.mu.Unlock()
+		return Message{}, err
+	}
+	if pauseRead {
+		s.inflight[op.id] = inflightOperation{op: op, pauseRead: true}
+	}
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.releaseOperationLocked(op)
+		s.mu.Unlock()
+	}()
+
+	if err := s.writeMessage(ctx, Message{
+		ID:       op.id,
+		Op:       req,
+		Controls: controls,
+	}); err != nil {
+		return Message{}, err
+	}
+
+	msg, err := op.Recv()
+	if err != nil {
+		if ctx.Err() != nil {
+			_ = s.terminate(errors.New("ldap: operation interrupted"))
+		}
+		return Message{}, err
+	}
+	return msg, nil
+}
+
+// abandon unregisters r from s.inflight and sends a best-effort Abandon if r is
+// still active.
+func (s *ClientSession) abandon(r *operation) {
+	s.mu.Lock()
+	if r.isCancel || s.inflight[r.id].op != r {
+		// Cancel operations cannot be abandoned (RFC 3909)
+		s.mu.Unlock()
+		return
+	}
+	if s.ctx.Err() != nil {
+		s.releaseOperationLocked(r)
+		s.mu.Unlock()
+		return
+	}
+	// Keep the Abandon operation in s.inflight while writing so a waiting Bind
+	// or StartTLS cannot write ahead of it.
+	abandonOp, err := s.allocOperationLocked(s.ctx)
+	if err != nil {
+		s.releaseOperationLocked(r)
+		s.mu.Unlock()
+		return
+	}
+	s.releaseOperationLocked(r)
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(s.ctx, defaultAbandonWriteTimeout)
+	defer cancel()
+	_ = s.writeMessage(ctx, Message{
+		ID: abandonOp.id,
+		Op: &AbandonRequest{MessageID: r.id},
+	})
+
+	s.mu.Lock()
+	s.releaseOperationLocked(abandonOp)
+	s.mu.Unlock()
+}
+
+// cancel sends a Cancel extended request (RFC 3909) for target and returns the
+// cancel operation.
+func (s *ClientSession) cancel(ctx context.Context, target *operation, controls []Control) (Operation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if target.isCancel {
+		// Cancel operations cannot be canceled (RFC 3909)
+		return nil, &Error{Code: ResultCannotCancel}
+	}
+
+	val, err := ber.Marshal(struct{ CancelID MessageID }{target.id}, EncodingOptions)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	if err := s.closeError(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	if s.inflight[target.id].op != target {
+		s.mu.Unlock()
+		return nil, &Error{Code: ResultTooLate}
+	}
+	cancelOp, err := s.allocOperationLocked(ctx)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	cancelOp.isCancel = true
+	s.mu.Unlock()
+
+	if err := s.writeMessage(ctx, Message{
+		ID:       cancelOp.id,
+		Op:       &ExtendedRequest{Name: OIDCancel, Value: val},
+		Controls: controls,
+	}); err != nil {
+		s.mu.Lock()
+		s.releaseOperationLocked(cancelOp)
+		s.mu.Unlock()
+		return nil, err
+	}
+	return cancelOp, nil
+}
+
+// lockExclusive acquires the exclusive session lock and waits for all in-flight
+// operations to finish. Callers must call unlockExclusive when done.
+func (s *ClientSession) lockExclusive(ctx context.Context) error {
+	s.mu.Lock()
+	if err := s.waitExclusiveDoneLocked(ctx); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	s.exclusive = exclusiveActive
+	var err error
+	for len(s.inflight) > 0 && s.ctx.Err() == nil {
+		if err = s.cond.waitContext(ctx, s.ctx); err != nil {
+			break
+		}
+	}
+	if err := cmp.Or(err, s.closeError(), ctx.Err()); err != nil {
+		s.exclusive = exclusiveNone
+		s.cond.broadcast()
+		if len(s.inflight) == 0 && s.onIdle != nil {
+			go s.onIdle(s)
+		}
+		s.mu.Unlock()
+		return err
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// unlockExclusive releases the exclusive session lock and notifies onIdle if
+// the session became idle.
+func (s *ClientSession) unlockExclusive() {
+	s.mu.Lock()
+	s.exclusive = exclusiveNone
+	s.cond.broadcast()
+	if len(s.inflight) == 0 && s.onIdle != nil {
+		go s.onIdle(s)
+	}
+	s.mu.Unlock()
+}
+
+// waitExclusiveDoneLocked waits until no exclusive operation is draining or
+// active. Callers must hold s.mu on entry and still hold it on return.
+func (s *ClientSession) waitExclusiveDoneLocked(ctx context.Context) error {
+	for s.exclusive != exclusiveNone && s.ctx.Err() == nil {
+		if err := s.cond.waitContext(ctx, s.ctx); err != nil {
+			return err
+		}
+	}
+	return cmp.Or(s.closeError(), ctx.Err())
+}
+
 // writeMessage writes msg under the write lock, honoring ctx while waiting for
 // the lock and while writing to the connection.
 //
@@ -1343,10 +1512,7 @@ func (s *ClientSession) writeMessage(ctx context.Context, msg Message) error {
 	}
 	defer s.writeMu.unlock()
 
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := s.closeError(); err != nil {
+	if err := cmp.Or(ctx.Err(), s.closeError()); err != nil {
 		return err
 	}
 
@@ -1379,27 +1545,6 @@ func (s *ClientSession) writeMessage(ctx context.Context, msg Message) error {
 	return s.terminate(err)
 }
 
-// sendAbandon sends a best-effort [AbandonRequest] for targetID.
-func (s *ClientSession) sendAbandon(targetID MessageID) {
-	s.mu.Lock()
-	if s.ctx.Err() != nil {
-		s.mu.Unlock()
-		return
-	}
-	id, err := s.allocIDLocked()
-	s.mu.Unlock()
-	if err != nil {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(s.ctx, defaultAbandonWriteTimeout)
-	defer cancel()
-	_ = s.writeMessage(ctx, Message{
-		ID: id,
-		Op: &AbandonRequest{MessageID: targetID},
-	})
-}
-
 // SimpleBind performs simple authentication with dn and password using LDAP
 // version 3 (RFC 4511, section 4.2). An empty dn and empty password performs an
 // anonymous bind. See [Bind] for details.
@@ -1419,10 +1564,7 @@ func (s *ClientSession) SimpleBind(ctx context.Context, dn string, password []by
 	if err != nil {
 		return err
 	}
-	if resp.Code != ResultSuccess {
-		return &Error{Result: resp.Result}
-	}
-	return nil
+	return resp.err()
 }
 
 // Bind sends a [BindRequest] (defaulting Version to 3) and returns the
@@ -1435,14 +1577,28 @@ func (s *ClientSession) Bind(ctx context.Context, req *BindRequest, opts ...Requ
 	if req == nil {
 		return nil, errors.New("ldap: nil bind request")
 	}
-	bindReq := *req
-	if bindReq.Version == 0 {
-		bindReq.Version = 3
-	}
-
-	resp, err := doSingle[*BindResponse]((&Client{Transport: s}).Do(ctx, &bindReq, opts...))
+	rc, err := buildRequestConfig(opts...)
 	if err != nil {
 		return nil, err
+	}
+	bindReq := *req
+	bindReq.Version = cmp.Or(bindReq.Version, 3)
+
+	if err := s.lockExclusive(ctx); err != nil {
+		return nil, err
+	}
+	defer s.unlockExclusive()
+
+	msg, err := s.roundTripExclusive(ctx, &bindReq, rc.controls, false)
+	if err != nil {
+		return nil, err
+	}
+	resp, ok := msg.Op.(*BindResponse)
+	if !ok {
+		return nil, s.terminate(fmt.Errorf("ldap: unexpected Bind response %T", msg.Op))
+	}
+	if rc.respControls != nil {
+		*rc.respControls = msg.Controls
 	}
 	if resp.Code != ResultSuccess && resp.Code != ResultSASLBindInProgress {
 		return nil, &Error{Result: resp.Result}
@@ -1467,33 +1623,20 @@ func (s *ClientSession) StartTLS(ctx context.Context, cfg *tls.Config, opts ...R
 		return err
 	}
 
-	if err := s.opMu.lock(ctx, s.ctx); err != nil {
+	if err := s.lockExclusive(ctx); err != nil {
 		return err
 	}
-	defer s.opMu.unlock()
+	defer s.unlockExclusive()
 
 	s.mu.Lock()
-	if err := s.closeError(); err != nil {
+	if s.tlsState != nil {
 		s.mu.Unlock()
-		return err
-	}
-	hasTLS := s.tlsState != nil
-	s.mu.Unlock()
-	if hasTLS {
 		return errors.New("ldap: TLS already active")
 	}
+	s.mu.Unlock()
 
-	creq, err := s.sendRequest(ctx, &ExtendedRequest{Name: OIDStartTLS}, rc.controls, true)
+	msg, err := s.roundTripExclusive(ctx, &ExtendedRequest{Name: OIDStartTLS}, rc.controls, true)
 	if err != nil {
-		return err
-	}
-	defer creq.close() //nolint:contextcheck // Cleanup runs after ctx may be canceled, bounded by the session context.
-
-	msg, _, err := creq.pull(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			_ = s.terminate(errors.New("ldap: StartTLS interrupted"))
-		}
 		return err
 	}
 
@@ -1504,9 +1647,9 @@ func (s *ClientSession) StartTLS(ctx context.Context, cfg *tls.Config, opts ...R
 	if rc.respControls != nil {
 		*rc.respControls = msg.Controls
 	}
-	if extResp.Code != ResultSuccess {
+	if err := extResp.err(); err != nil {
 		// Server refused StartTLS; cleartext session remains usable.
-		return &Error{Result: extResp.Result}
+		return err
 	}
 
 	if err := s.writeMu.lock(ctx, s.ctx); err != nil {

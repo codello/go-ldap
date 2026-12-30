@@ -14,7 +14,7 @@ var (
 	relativeLDAPDNSchema = &asn1.Schema{Name: "RelativeLDAPDN", Builtin: asn1.BuiltinOctetString}
 )
 
-// operationAlts defines the ASN.1 CHOICE alternatives for [Operation].
+// operationAlts defines the ASN.1 CHOICE alternatives for [ProtocolOp].
 type operationAlts struct {
 	asn1.Choice
 	BindRequest           *BindRequest
@@ -57,7 +57,7 @@ func (Message) ASN1Schema() *asn1.Schema {
 		Builtin: asn1.BuiltinSequence,
 		Components: []asn1.Component{
 			{Name: "messageID", Schema: asn1.ComponentSchema[MessageID]()},
-			{Name: "protocolOp", Schema: asn1.ComponentSchema[Operation]()},
+			{Name: "protocolOp", Schema: asn1.ComponentSchema[ProtocolOp]()},
 			{
 				Name:     "controls",
 				Taggings: []asn1.Tagging{{Tag: asn1.ClassContextSpecific | 0}},

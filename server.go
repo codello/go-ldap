@@ -27,7 +27,7 @@ var (
 	ErrRequestAbandoned = errors.New("ldap: request abandoned")
 
 	// ErrRequestCanceled is used as the request context cancellation cause when
-	// cancellation is requested via [Session.Cancel].
+	// cancellation is requested via [ServerSession.Cancel].
 	//
 	// Note that RFC 3909 requires that a successful cancellation does not leave
 	// any observable changes to directory data.
@@ -40,13 +40,13 @@ var (
 
 // Handler responds to an LDAP [Message].
 //
-// ServeLDAP receives a ctx for the current request. It carries the [*Session]
-// and [*Server] (see [SessionFromContext] and [ServerFromContext]). The ctx
-// indicates the lifetime of the request. It is canceled when one of the
-// following occurs:
+// ServeLDAP receives a ctx for the current request. It carries the
+// [*ServerSession] and [*Server] (see [SessionFromContext] and
+// [ServerFromContext]). The ctx indicates the lifetime of the request. It is
+// canceled when one of the following occurs:
 //
-//   - The request is abandoned via [Session.Abandon].
-//   - The request is canceled via [Session.Cancel].
+//   - The request is abandoned via [ServerSession.Abandon].
+//   - The request is canceled via [ServerSession.Cancel].
 //   - The session closes.
 //   - The handler returns.
 //
@@ -76,14 +76,14 @@ type ResponseWriter interface {
 	// WriteResponse writes resp with optional controls using the request's
 	// message ID. It returns [ErrRequestAbandoned] if the request was
 	// abandoned and [ErrSessionClosed] if the session has closed.
-	WriteResponse(resp Response, controls ...Control) error
+	WriteResponse(resp ResponseOp, controls ...Control) error
 }
 
-// WriteResult writes the [Response] for op carrying res and optional controls
-// to w. If op is not a [Request] that expects a response, WriteResult writes
+// WriteResult writes the [ResponseOp] for op carrying res and optional controls
+// to w. If op is not a [RequestOp] that expects a response, WriteResult writes
 // nothing and returns nil.
-func WriteResult(w ResponseWriter, op Operation, res Result, controls ...Control) error {
-	var resp Response
+func WriteResult(w ResponseWriter, op ProtocolOp, res Result, controls ...Control) error {
+	var resp ResponseOp
 	switch op.(type) {
 	case *BindRequest:
 		resp = &BindResponse{Result: res}
@@ -114,10 +114,10 @@ const (
 	serverContextKey
 )
 
-// SessionFromContext returns the [*Session] stored in ctx, or nil if none is
-// present.
-func SessionFromContext(ctx context.Context) *Session {
-	s, _ := ctx.Value(sessionContextKey).(*Session)
+// SessionFromContext returns the [*ServerSession] stored in ctx, or nil if none
+// is present.
+func SessionFromContext(ctx context.Context) *ServerSession {
+	s, _ := ctx.Value(sessionContextKey).(*ServerSession)
 	return s
 }
 
@@ -172,7 +172,7 @@ type Limits struct {
 // DefaultLimits returns the default [Limits] for s.
 // Authenticated sessions receive higher message-size and pending-request
 // limits than anonymous sessions. IdleTimeout is disabled by default.
-func DefaultLimits(s *Session) Limits {
+func DefaultLimits(s *ServerSession) Limits {
 	l := Limits{
 		MaxMessageSize: defaultAnonMaxMessageSize,
 		MaxPending:     defaultAnonMaxPending,
@@ -188,7 +188,7 @@ func DefaultLimits(s *Session) Limits {
 
 // sessionLimits resolves the effective [Limits] for sess, replacing zero fields
 // with values from [DefaultLimits].
-func (s *Server) sessionLimits(sess *Session) Limits {
+func (s *Server) sessionLimits(sess *ServerSession) Limits {
 	if s.SessionLimits == nil {
 		return DefaultLimits(sess)
 	}
@@ -212,9 +212,9 @@ const defaultShutdownWriteTimeout = 5 * time.Second
 //
 // Server handles TLS transparently: If an accepted connection implements
 // ConnectionState() tls.ConnectionState (such as [*tls.Conn]), the server
-// records its TLS state for [Session.TLSConnectionState]. If the connection
-// implements HandshakeContext(context.Context) error, the handshake is
-// completed under [Limits.ReadTimeout] before the session is initialized.
+// records its TLS state for [ServerSession.TLSConnectionState]. If the
+// connection implements HandshakeContext(context.Context) error, the handshake
+// is completed under [Limits.ReadTimeout] before the session is initialized.
 // Custom TLS wrappers without HandshakeContext must complete the handshake
 // before returning from Accept.
 //
@@ -254,13 +254,14 @@ type Server struct {
 	//
 	// Note that Synchronous does not enforce exclusivity: Other requests may
 	// still be running when a synchronous request starts. Handlers can use
-	// [SessionFromContext] to inspect the [*Session] for running requests.
+	// [SessionFromContext] to inspect the [*ServerSession] for running
+	// requests.
 	Synchronous func(msg Message) bool
 
 	// SessionLimits optionally returns per-session resource limits and
 	// timeouts. It is called frequently on active sessions, so implementations
 	// should be fast. If nil, [DefaultLimits] is used.
-	SessionLimits func(s *Session) Limits
+	SessionLimits func(s *ServerSession) Limits
 
 	// BaseContext optionally specifies a function that returns the base context
 	// for incoming sessions on this server. The provided Listener is the
@@ -272,7 +273,7 @@ type Server struct {
 	// used for a new session. The provided ctx is derived from BaseContext,
 	// carries the [*Server], and is canceled when the session closes.
 	// SessionContext must return a non-nil context.
-	SessionContext func(ctx context.Context, s *Session) context.Context
+	SessionContext func(ctx context.Context, s *ServerSession) context.Context
 
 	// ErrorLog specifies an optional logger for server errors, failed TLS
 	// handshakes, and recovered handler panics. If nil, [slog.Default] is used.
@@ -282,7 +283,7 @@ type Server struct {
 
 	mu            sync.Mutex
 	listeners     map[*onceCloseListener]struct{}
-	sessions      map[*Session]struct{}
+	sessions      map[*ServerSession]struct{}
 	sessionsEmpty chan struct{}
 	onShutdown    []func()
 }
@@ -521,14 +522,14 @@ func (s *Server) closeListenersLocked() error {
 
 // trackSession adds sess to the active session set unless the server is
 // shutting down.
-func (s *Server) trackSession(sess *Session) bool {
+func (s *Server) trackSession(sess *ServerSession) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.inShutdown.Load() {
 		return false
 	}
 	if s.sessions == nil {
-		s.sessions = make(map[*Session]struct{})
+		s.sessions = make(map[*ServerSession]struct{})
 	}
 	s.sessions[sess] = struct{}{}
 	return true
@@ -536,7 +537,7 @@ func (s *Server) trackSession(sess *Session) bool {
 
 // untrackSession removes sess from the active session set and wakes any
 // Shutdown waiters once no sessions remain.
-func (s *Server) untrackSession(sess *Session) {
+func (s *Server) untrackSession(sess *ServerSession) {
 	s.mu.Lock()
 	delete(s.sessions, sess)
 	if len(s.sessions) == 0 && s.sessionsEmpty != nil {
@@ -588,8 +589,8 @@ func (s *Server) logger() *slog.Logger {
 	return cmp.Or(s.ErrorLog, slog.Default())
 }
 
-// sessionState tracks the lifecycle state of a [Session]. The lifecycle goes
-// through the following states monotonically:
+// sessionState tracks the lifecycle state of a [ServerSession]. The lifecycle
+// goes through the following states monotonically:
 //
 //	sessionOpen
 //	sessionDraining
@@ -648,7 +649,7 @@ func (s sessionRequestState) checkWritable() error {
 // sessionRequest tracks the lifecycle of a single dispatched request and
 // implements [ResponseWriter] for it.
 type sessionRequest struct {
-	sess      *Session
+	sess      *ServerSession
 	id        MessageID
 	cancelCtx context.CancelCauseFunc
 
@@ -659,8 +660,8 @@ type sessionRequest struct {
 	done       chan struct{} // closed once on final write, abandon, or finish
 }
 
-// signalDoneLocked closes r.done if a [Session.Cancel] waiter is attached.
-// Callers must hold r.sess.mu.
+// signalDoneLocked closes r.done if a [ServerSession.Cancel] waiter is
+// attached. Callers must hold r.sess.mu.
 func (r *sessionRequest) signalDoneLocked() {
 	if r.done != nil {
 		close(r.done)
@@ -669,7 +670,7 @@ func (r *sessionRequest) signalDoneLocked() {
 }
 
 // WriteResponse implements [ResponseWriter].
-func (r *sessionRequest) WriteResponse(resp Response, controls ...Control) error {
+func (r *sessionRequest) WriteResponse(resp ResponseOp, controls ...Control) error {
 	if resp == nil {
 		return errors.New("ldap: nil response")
 	}
@@ -735,9 +736,9 @@ var (
 	aLongTimeAgo = time.Unix(1, 0)
 )
 
-// Session holds the server state and transport of an active LDAP session. All
-// exported methods on Session are safe for concurrent use.
-type Session struct {
+// ServerSession holds the server state and transport of an active LDAP session.
+// All exported methods on ServerSession are safe for concurrent use.
+type ServerSession struct {
 	server     *Server
 	localAddr  net.Addr
 	remoteAddr net.Addr
@@ -760,11 +761,11 @@ type Session struct {
 	handlers waitCounter
 }
 
-// newSession initializes a [Session] over rawConn.
-func (s *Server) newSession(parent context.Context, rawConn net.Conn) *Session {
+// newSession initializes a [ServerSession] over rawConn.
+func (s *Server) newSession(parent context.Context, rawConn net.Conn) *ServerSession {
 	ctx, cancel := context.WithCancelCause(parent)
 	pc := &peekConn{Conn: rawConn}
-	sess := &Session{
+	sess := &ServerSession{
 		server:     s,
 		localAddr:  rawConn.LocalAddr(),
 		remoteAddr: rawConn.RemoteAddr(),
@@ -780,7 +781,7 @@ func (s *Server) newSession(parent context.Context, rawConn net.Conn) *Session {
 // tlsHandshake ensures any TLS connection c has completed its handshake and
 // returns its connection state. If abortOnDrain is true, graceful shutdown
 // cancels an in-progress handshake.
-func (s *Session) tlsHandshake(c net.Conn, abortOnDrain bool) (tls.ConnectionState, bool, error) {
+func (s *ServerSession) tlsHandshake(c net.Conn, abortOnDrain bool) (tls.ConnectionState, bool, error) {
 	cs, hasCS := c.(interface{ ConnectionState() tls.ConnectionState })
 	if hasCS {
 		if st := cs.ConnectionState(); st.HandshakeComplete {
@@ -836,7 +837,7 @@ func (s *Session) tlsHandshake(c net.Conn, abortOnDrain bool) (tls.ConnectionSta
 
 // serve runs the full lifecycle of the session. It's intended to be run as a
 // dedicated goroutine.
-func (s *Session) serve() {
+func (s *ServerSession) serve() {
 	ctx := s.ctx
 	defer func() {
 		if r := recover(); r != nil {
@@ -930,7 +931,7 @@ func (s *Session) serve() {
 // connection, returning the message along with the session limits sampled when
 // it arrived. If an error occurs or the limits are violated, it sends a Notice
 // of Disconnection and closes the session.
-func (s *Session) readMessage() (Message, Limits, error) {
+func (s *ServerSession) readMessage() (Message, Limits, error) {
 	s.mu.Lock()
 	switch s.state {
 	case sessionDraining:
@@ -993,7 +994,7 @@ func (s *Session) readMessage() (Message, Limits, error) {
 
 // armIdleDeadline updates the read deadline to the session's current
 // IdleTimeout if the session is currently idle.
-func (s *Session) armIdleDeadline() {
+func (s *ServerSession) armIdleDeadline() {
 	timeout := s.server.sessionLimits(s).IdleTimeout
 	if timeout <= 0 {
 		return
@@ -1007,7 +1008,7 @@ func (s *Session) armIdleDeadline() {
 
 // startHandlerLocked registers req and runs its handler in a new goroutine.
 // Callers must hold s.mu.
-func (s *Session) startHandlerLocked(ctx context.Context, req *sessionRequest, msg Message) {
+func (s *ServerSession) startHandlerLocked(ctx context.Context, req *sessionRequest, msg Message) {
 	s.inflight[req.id] = req
 	s.handlers.add()
 	go func() {
@@ -1018,7 +1019,7 @@ func (s *Session) startHandlerLocked(ctx context.Context, req *sessionRequest, m
 
 // invokeHandler runs the server handler for a single request. If the handler
 // panics, the session is closed.
-func (s *Session) invokeHandler(ctx context.Context, req *sessionRequest, msg Message) {
+func (s *ServerSession) invokeHandler(ctx context.Context, req *sessionRequest, msg Message) {
 	defer func() {
 		s.mu.Lock()
 		req.state = sessionReqFinished
@@ -1049,7 +1050,7 @@ func (s *Session) invokeHandler(ctx context.Context, req *sessionRequest, msg Me
 // finishHandler removes req from the in-flight table if it is still present,
 // decrements the active handler count, wakes waiters, and arms the idle
 // deadline if the session is now idle.
-func (s *Session) finishHandler(req *sessionRequest) {
+func (s *ServerSession) finishHandler(req *sessionRequest) {
 	s.mu.Lock()
 	if s.inflight[req.id] == req {
 		delete(s.inflight, req.id)
@@ -1064,7 +1065,7 @@ func (s *Session) finishHandler(req *sessionRequest) {
 }
 
 // drainHandlers blocks until all running asynchronous request handlers return.
-func (s *Session) drainHandlers() {
+func (s *ServerSession) drainHandlers() {
 	s.mu.Lock()
 	ch := s.handlers.doneChan()
 	s.mu.Unlock()
@@ -1076,7 +1077,7 @@ func (s *Session) drainHandlers() {
 // writeMessageLocked writes msg using the session's WriteTimeout. During
 // graceful shutdown, a fallback write deadline is applied if WriteTimeout is
 // non-positive. Callers must hold s.writeMu.
-func (s *Session) writeMessageLocked(msg Message) error {
+func (s *ServerSession) writeMessageLocked(msg Message) error {
 	s.mu.Lock()
 	state := s.state
 	s.mu.Unlock()
@@ -1097,7 +1098,7 @@ func (s *Session) writeMessageLocked(msg Message) error {
 
 // beginShutdown stops the read loop from accepting further messages once the
 // current message has been fully read. Any pending TLS handshake is aborted.
-func (s *Session) beginShutdown() {
+func (s *ServerSession) beginShutdown() {
 	s.mu.Lock()
 	var hsCancel context.CancelCauseFunc
 	if s.state == sessionOpen {
@@ -1115,18 +1116,18 @@ func (s *Session) beginShutdown() {
 }
 
 // LocalAddr returns the local network address of the session.
-func (s *Session) LocalAddr() net.Addr {
+func (s *ServerSession) LocalAddr() net.Addr {
 	return s.localAddr
 }
 
 // RemoteAddr returns the remote network address of the session.
-func (s *Session) RemoteAddr() net.Addr {
+func (s *ServerSession) RemoteAddr() net.Addr {
 	return s.remoteAddr
 }
 
 // TLSConnectionState returns the active TLS connection state of the session.
 // It returns false if TLS is not active.
-func (s *Session) TLSConnectionState() (tls.ConnectionState, bool) {
+func (s *ServerSession) TLSConnectionState() (tls.ConnectionState, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.tlsState == nil {
@@ -1136,7 +1137,7 @@ func (s *Session) TLSConnectionState() (tls.ConnectionState, bool) {
 }
 
 // AuthzID returns the current authorization identity of the session.
-func (s *Session) AuthzID() AuthzID {
+func (s *ServerSession) AuthzID() AuthzID {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.authzID
@@ -1146,7 +1147,7 @@ func (s *Session) AuthzID() AuthzID {
 // only update the identity during [Server.SessionContext] or synchronous
 // requests (such as [BindRequest]) so concurrent request handlers observe a
 // stable identity.
-func (s *Session) SetAuthzID(id AuthzID) {
+func (s *ServerSession) SetAuthzID(id AuthzID) {
 	s.mu.Lock()
 	s.authzID = id
 	s.mu.Unlock()
@@ -1154,7 +1155,7 @@ func (s *Session) SetAuthzID(id AuthzID) {
 
 // InFlight returns the number of asynchronous requests currently in progress
 // on the session.
-func (s *Session) InFlight() int {
+func (s *ServerSession) InFlight() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.inflight)
@@ -1164,7 +1165,7 @@ func (s *Session) InFlight() int {
 // messageID and prevents it from writing further responses. If no matching
 // request is in progress, or the request cannot be abandoned, Abandon does
 // nothing. Synchronous requests cannot be abandoned.
-func (s *Session) Abandon(messageID MessageID) {
+func (s *ServerSession) Abandon(messageID MessageID) {
 	s.mu.Lock()
 	req := s.inflight[messageID]
 	var cancel context.CancelCauseFunc
@@ -1182,8 +1183,8 @@ func (s *Session) Abandon(messageID MessageID) {
 
 // AbandonAll cancels all abandonable asynchronous requests currently in
 // progress on the session and prevents them from writing further responses. See
-// [Session.Abandon] for details.
-func (s *Session) AbandonAll() {
+// [ServerSession.Abandon] for details.
+func (s *ServerSession) AbandonAll() {
 	s.mu.Lock()
 	cancels := make([]context.CancelCauseFunc, 0, len(s.inflight))
 	for _, req := range s.inflight {
@@ -1209,7 +1210,7 @@ func (s *Session) AbandonAll() {
 // [ResultTooLate] otherwise. If cancellation is already in progress for
 // messageID, Cancel returns [ResultTooLate] immediately. If ctx expires while
 // waiting, the target request remains canceled and ctx.Err() is returned.
-func (s *Session) Cancel(ctx context.Context, messageID MessageID) error {
+func (s *ServerSession) Cancel(ctx context.Context, messageID MessageID) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1265,7 +1266,7 @@ func (s *Session) Cancel(ctx context.Context, messageID MessageID) error {
 // WaitHandlers blocks until all running asynchronous request handlers return,
 // ctx is done, or the session closes. It must be called during a synchronous
 // request.
-func (s *Session) WaitHandlers(ctx context.Context) error {
+func (s *ServerSession) WaitHandlers(ctx context.Context) error {
 	s.mu.Lock()
 	if s.state == sessionClosed {
 		s.mu.Unlock()
@@ -1298,13 +1299,14 @@ func (s *Session) WaitHandlers(ctx context.Context) error {
 // If fn returns a TLS connection whose handshake is not complete and that
 // implements HandshakeContext(context.Context) error, Upgrade completes the
 // handshake under [Limits.ReadTimeout] and records the state for
-// [Session.TLSConnectionState]. Custom TLS wrappers without HandshakeContext
-// must complete the handshake before returning from fn. If fn returns an error
-// or a nil connection, or if the handshake fails, Upgrade closes the session.
+// [ServerSession.TLSConnectionState]. Custom TLS wrappers without
+// HandshakeContext must complete the handshake before returning from fn. If fn
+// returns an error or a nil connection, or if the handshake fails, Upgrade
+// closes the session.
 //
 // Upgrade does not wait for running request handlers. Callers should call
-// [Session.WaitHandlers] first if required. Upgrade panics if fn is nil.
-func (s *Session) Upgrade(fn func(net.Conn) (net.Conn, error)) error {
+// [ServerSession.WaitHandlers] first if required. Upgrade panics if fn is nil.
+func (s *ServerSession) Upgrade(fn func(net.Conn) (net.Conn, error)) error {
 	if fn == nil {
 		panic("ldap: nil upgrade function")
 	}
@@ -1363,7 +1365,7 @@ func (s *Session) Upgrade(fn func(net.Conn) (net.Conn, error)) error {
 
 // Notify sends an unsolicited notification with message ID 0 (RFC 4511,
 // section 4.4).
-func (s *Session) Notify(resp *ExtendedResponse, controls ...Control) error {
+func (s *ServerSession) Notify(resp *ExtendedResponse, controls ...Control) error {
 	if resp == nil {
 		return errors.New("ldap: nil notification")
 	}
@@ -1379,7 +1381,7 @@ func (s *Session) Notify(resp *ExtendedResponse, controls ...Control) error {
 // Disconnect sends a Notice of Disconnection (RFC 4511, section 4.4.1) with
 // code and diagnostic message, then closes the session. Calling Disconnect on a
 // closed session has no effect and returns [ErrSessionClosed].
-func (s *Session) Disconnect(code ResultCode, message string) error {
+func (s *ServerSession) Disconnect(code ResultCode, message string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -1397,7 +1399,7 @@ func (s *Session) Disconnect(code ResultCode, message string) error {
 
 // Close closes the underlying connection and cancels the session context.
 // Calling Close more than once has no effect and returns nil.
-func (s *Session) Close() error {
+func (s *ServerSession) Close() error {
 	s.mu.Lock()
 	if s.state == sessionClosed {
 		s.mu.Unlock()

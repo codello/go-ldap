@@ -12,26 +12,26 @@ import (
 // section 4.1.1).
 type Message struct {
 	ID       MessageID
-	Op       Operation
+	Op       ProtocolOp
 	Controls []Control
 }
 
-// Operation is an LDAP protocol operation carried in a [Message]. All concrete
+// ProtocolOp is an LDAP protocol operation carried in a [Message]. All concrete
 // implementations are pointer types. Unknown extensible operations decode as
 // nil.
-type Operation interface {
-	isOperation(_ asn1.ChoiceOf[operationAlts])
+type ProtocolOp interface {
+	isProtocolOp(_ asn1.ChoiceOf[operationAlts])
 }
 
-// Request is an LDAP [Operation] sent by a client to a server.
-type Request interface {
-	Operation
-	isRequest()
+// RequestOp is an LDAP [ProtocolOp] sent by a client to a server.
+type RequestOp interface {
+	ProtocolOp
+	isRequestOp()
 }
 
-// Response is an LDAP [Operation] sent by a server to a client.
-type Response interface {
-	Operation
+// ResponseOp is an LDAP [ProtocolOp] sent by a server to a client.
+type ResponseOp interface {
+	ProtocolOp
 	finalResponse() (ResultCode, bool)
 }
 
@@ -378,38 +378,38 @@ type IntermediateResponse struct {
 	Value []byte
 }
 
-func (*BindRequest) isOperation(asn1.ChoiceOf[operationAlts])           {}
-func (*BindResponse) isOperation(asn1.ChoiceOf[operationAlts])          {}
-func (*UnbindRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
-func (*SearchRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
-func (*SearchResultEntry) isOperation(asn1.ChoiceOf[operationAlts])     {}
-func (*SearchResultDone) isOperation(asn1.ChoiceOf[operationAlts])      {}
-func (*SearchResultReference) isOperation(asn1.ChoiceOf[operationAlts]) {}
-func (*ModifyRequest) isOperation(asn1.ChoiceOf[operationAlts])         {}
-func (*ModifyResponse) isOperation(asn1.ChoiceOf[operationAlts])        {}
-func (*AddRequest) isOperation(asn1.ChoiceOf[operationAlts])            {}
-func (*AddResponse) isOperation(asn1.ChoiceOf[operationAlts])           {}
-func (*DelRequest) isOperation(asn1.ChoiceOf[operationAlts])            {}
-func (*DelResponse) isOperation(asn1.ChoiceOf[operationAlts])           {}
-func (*ModifyDNRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
-func (*ModifyDNResponse) isOperation(asn1.ChoiceOf[operationAlts])      {}
-func (*CompareRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
-func (*CompareResponse) isOperation(asn1.ChoiceOf[operationAlts])       {}
-func (*AbandonRequest) isOperation(asn1.ChoiceOf[operationAlts])        {}
-func (*ExtendedRequest) isOperation(asn1.ChoiceOf[operationAlts])       {}
-func (*ExtendedResponse) isOperation(asn1.ChoiceOf[operationAlts])      {}
-func (*IntermediateResponse) isOperation(asn1.ChoiceOf[operationAlts])  {}
+func (*BindRequest) isProtocolOp(asn1.ChoiceOf[operationAlts])           {}
+func (*BindResponse) isProtocolOp(asn1.ChoiceOf[operationAlts])          {}
+func (*UnbindRequest) isProtocolOp(asn1.ChoiceOf[operationAlts])         {}
+func (*SearchRequest) isProtocolOp(asn1.ChoiceOf[operationAlts])         {}
+func (*SearchResultEntry) isProtocolOp(asn1.ChoiceOf[operationAlts])     {}
+func (*SearchResultDone) isProtocolOp(asn1.ChoiceOf[operationAlts])      {}
+func (*SearchResultReference) isProtocolOp(asn1.ChoiceOf[operationAlts]) {}
+func (*ModifyRequest) isProtocolOp(asn1.ChoiceOf[operationAlts])         {}
+func (*ModifyResponse) isProtocolOp(asn1.ChoiceOf[operationAlts])        {}
+func (*AddRequest) isProtocolOp(asn1.ChoiceOf[operationAlts])            {}
+func (*AddResponse) isProtocolOp(asn1.ChoiceOf[operationAlts])           {}
+func (*DelRequest) isProtocolOp(asn1.ChoiceOf[operationAlts])            {}
+func (*DelResponse) isProtocolOp(asn1.ChoiceOf[operationAlts])           {}
+func (*ModifyDNRequest) isProtocolOp(asn1.ChoiceOf[operationAlts])       {}
+func (*ModifyDNResponse) isProtocolOp(asn1.ChoiceOf[operationAlts])      {}
+func (*CompareRequest) isProtocolOp(asn1.ChoiceOf[operationAlts])        {}
+func (*CompareResponse) isProtocolOp(asn1.ChoiceOf[operationAlts])       {}
+func (*AbandonRequest) isProtocolOp(asn1.ChoiceOf[operationAlts])        {}
+func (*ExtendedRequest) isProtocolOp(asn1.ChoiceOf[operationAlts])       {}
+func (*ExtendedResponse) isProtocolOp(asn1.ChoiceOf[operationAlts])      {}
+func (*IntermediateResponse) isProtocolOp(asn1.ChoiceOf[operationAlts])  {}
 
-func (*BindRequest) isRequest()     {}
-func (*UnbindRequest) isRequest()   {}
-func (*SearchRequest) isRequest()   {}
-func (*ModifyRequest) isRequest()   {}
-func (*AddRequest) isRequest()      {}
-func (*DelRequest) isRequest()      {}
-func (*ModifyDNRequest) isRequest() {}
-func (*CompareRequest) isRequest()  {}
-func (*AbandonRequest) isRequest()  {}
-func (*ExtendedRequest) isRequest() {}
+func (*BindRequest) isRequestOp()     {}
+func (*UnbindRequest) isRequestOp()   {}
+func (*SearchRequest) isRequestOp()   {}
+func (*ModifyRequest) isRequestOp()   {}
+func (*AddRequest) isRequestOp()      {}
+func (*DelRequest) isRequestOp()      {}
+func (*ModifyDNRequest) isRequestOp() {}
+func (*CompareRequest) isRequestOp()  {}
+func (*AbandonRequest) isRequestOp()  {}
+func (*ExtendedRequest) isRequestOp() {}
 
 func (r *BindResponse) finalResponse() (ResultCode, bool) {
 	if r == nil {
@@ -473,10 +473,10 @@ func (r *ExtendedResponse) finalResponse() (ResultCode, bool) {
 
 func (*IntermediateResponse) finalResponse() (ResultCode, bool) { return 0, false }
 
-// isFinalResponse reports whether op is a final [Response] that terminates the
-// operation for its message ID.
-func isFinalResponse(op Operation) bool {
-	if r, ok := op.(Response); ok {
+// isFinalResponse reports whether op is a final [ResponseOp] that terminates
+// the operation for its message ID.
+func isFinalResponse(op ProtocolOp) bool {
+	if r, ok := op.(ResponseOp); ok {
 		_, final := r.finalResponse()
 		return final
 	}

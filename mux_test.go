@@ -19,8 +19,8 @@ func TestServeMux_UnregisteredDefaults(t *testing.T) {
 	var mux ldap.ServeMux
 
 	tests := map[string]struct {
-		op   ldap.Operation
-		want ldap.Response
+		op   ldap.ProtocolOp
+		want ldap.ResponseOp
 	}{
 		"Bind":     {&ldap.BindRequest{Version: 3}, &ldap.BindResponse{Code: ldap.ResultUnwillingToPerform}},
 		"Search":   {&ldap.SearchRequest{}, &ldap.SearchResultDone{Code: ldap.ResultUnwillingToPerform}},
@@ -98,8 +98,8 @@ func TestServeMux_Operations(t *testing.T) {
 
 	// TestServeMux_CriticalControls tests the success responses.
 	tests := map[string]struct {
-		op   ldap.Request
-		want ldap.Response
+		op   ldap.RequestOp
+		want ldap.ResponseOp
 	}{
 		"BindNil":        {&ldap.BindRequest{}, &ldap.BindResponse{}},
 		"BindCustom":     {&ldap.BindRequest{Name: "cn=sasl"}, &ldap.BindResponse{Code: ldap.ResultSASLBindInProgress, ServerSASLCreds: []byte("challenge")}},
@@ -292,7 +292,7 @@ func TestServeMux_Errors(t *testing.T) {
 				Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel},
 			})
 
-			got := map[ldap.MessageID]ldap.Operation{}
+			got := map[ldap.MessageID]ldap.ProtocolOp{}
 			for range 2 {
 				msg := mustRead(t, c)
 				got[msg.ID] = msg.Op
@@ -327,7 +327,7 @@ func TestServeMux_Errors(t *testing.T) {
 			<-started
 			mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
 
-			got := map[ldap.MessageID]ldap.Operation{}
+			got := map[ldap.MessageID]ldap.ProtocolOp{}
 			for range 2 {
 				msg := mustRead(t, c)
 				got[msg.ID] = msg.Op
@@ -360,7 +360,7 @@ func TestServeMux_Errors(t *testing.T) {
 			<-started
 			mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.ExtendedRequest{Name: ldap.OIDCancel}})
 
-			got := map[ldap.MessageID]ldap.Operation{}
+			got := map[ldap.MessageID]ldap.ProtocolOp{}
 			for range 2 {
 				msg := mustRead(t, c)
 				got[msg.ID] = msg.Op
@@ -499,7 +499,7 @@ func TestServeMux_ControlsAndIntermediate(t *testing.T) {
 		})
 	}
 
-	noRespOps := map[string]ldap.Request{
+	noRespOps := map[string]ldap.RequestOp{
 		"Abandon": &ldap.AbandonRequest{MessageID: 5},
 		"Unbind":  &ldap.UnbindRequest{},
 	}
@@ -564,8 +564,8 @@ func TestServeMux_CriticalControls(t *testing.T) {
 	}, optA, optB)
 
 	ops := map[string]struct {
-		op   ldap.Request
-		want ldap.Response // response to allowed controls
+		op   ldap.RequestOp
+		want ldap.ResponseOp // response to allowed controls
 	}{
 		"Bind":     {&ldap.BindRequest{Version: 3}, &ldap.BindResponse{}},
 		"Search":   {&ldap.SearchRequest{}, &ldap.SearchResultDone{}},

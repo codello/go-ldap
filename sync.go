@@ -62,6 +62,9 @@ func (l contextLock) lock(ctx, done context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := context.Cause(done); err != nil {
+		return err
+	}
 	select {
 	case <-l:
 		return nil
@@ -80,98 +83,60 @@ func (l contextLock) tryLock() bool {
 	}
 }
 
-// unlock releases l.
+// unlock releases l. It panics if l is not locked.
 func (l contextLock) unlock() {
-	l <- struct{}{}
+	select {
+	case l <- struct{}{}:
+	default:
+		panic("ldap: unlock of unlocked contextLock")
+	}
 }
 
-// contextRWLock is a reader/writer lock whose blocking acquisitions can be
-// canceled by context cancellation. Writers block new readers while draining
-// active ones.
-type contextRWLock struct {
-	mu      sync.Mutex
-	readers waitCounter
-	writer  chan struct{} // non-nil while a writer holds or is acquiring the lock
+// contextCond is a condition variable like [sync.Cond] whose wait can be
+// canceled by context.
+type contextCond struct {
+	L  sync.Locker
+	mu sync.Mutex
+	ch chan struct{} // lazily created, closed and cleared on broadcast
 }
 
-// waitWriterLocked waits until no writer is active and checks that neither ctx
-// nor done is finished. Callers must hold l.mu.
-func (l *contextRWLock) waitWriterLocked(ctx, done context.Context) error {
-	for l.writer != nil && done.Err() == nil {
-		ch := l.writer
-		l.mu.Unlock()
-		err := waitContext(ctx, done, ch)
-		l.mu.Lock()
-		if err != nil {
-			return err
-		}
-	}
-	if done.Err() != nil {
-		return context.Cause(done)
-	}
-	return ctx.Err()
+// wait works like [sync.Cond.Wait].
+func (c *contextCond) wait() {
+	ch := c.waitChan()
+	c.L.Unlock()
+	<-ch
+	c.L.Lock()
 }
 
-// rLock acquires a shared lock, or returns ctx.Err() or context.Cause(done) if
-// either context finishes first.
-func (l *contextRWLock) rLock(ctx, done context.Context) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if err := l.waitWriterLocked(ctx, done); err != nil {
-		return err
-	}
-	l.readers.add()
-	return nil
+// waitContext works like [sync.Cond.Wait] but accepts contexts for
+// cancellation. It returns ctx.Err() if ctx finishes, or context.Cause(done)
+// if done finishes.
+func (c *contextCond) waitContext(ctx, done context.Context) error {
+	ch := c.waitChan()
+	c.L.Unlock()
+	err := waitContext(ctx, done, ch)
+	c.L.Lock()
+	return err
 }
 
-// rUnlock releases a shared lock.
-func (l *contextRWLock) rUnlock() {
-	l.mu.Lock()
-	l.readers.done()
-	l.mu.Unlock()
+func (c *contextCond) waitChan() <-chan struct{} {
+	c.mu.Lock()
+	if c.ch == nil {
+		c.ch = make(chan struct{})
+	}
+	ch := c.ch
+	c.mu.Unlock()
+	return ch
 }
 
-// lock acquires an exclusive lock, or returns ctx.Err() or context.Cause(done)
-// if either context finishes first.
-func (l *contextRWLock) lock(ctx, done context.Context) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if err := l.waitWriterLocked(ctx, done); err != nil {
-		return err
+// broadcast works like [sync.Cond.Broadcast].
+func (c *contextCond) broadcast() {
+	c.mu.Lock()
+	if c.ch != nil {
+		close(c.ch)
+		c.ch = nil
 	}
-
-	l.writer = make(chan struct{})
-
-	for !l.readers.isEmpty() && done.Err() == nil {
-		ch := l.readers.doneChan()
-		l.mu.Unlock()
-		err := waitContext(ctx, done, ch)
-		l.mu.Lock()
-		if err != nil {
-			l.unlockLocked()
-			return err
-		}
-	}
-	if done.Err() != nil {
-		l.unlockLocked()
-		return context.Cause(done)
-	}
-	return nil
-}
-
-// unlock releases an exclusive lock.
-func (l *contextRWLock) unlock() {
-	l.mu.Lock()
-	l.unlockLocked()
-	l.mu.Unlock()
-}
-
-func (l *contextRWLock) unlockLocked() {
-	if l.writer == nil {
-		return
-	}
-	close(l.writer)
-	l.writer = nil
+	c.mu.Unlock()
 }
 
 // waitContext waits until ch receives or closes, or until ctx or done finishes.

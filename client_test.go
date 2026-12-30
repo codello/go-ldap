@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"iter"
 	"log/slog"
 	"net"
 	"reflect"
@@ -21,6 +20,7 @@ import (
 
 	"codello.dev/ldap"
 	"codello.dev/ldap/control"
+	"codello.dev/ldap/ext"
 	"codello.dev/ldap/filter"
 )
 
@@ -49,14 +49,39 @@ func TestClient_Results(t *testing.T) {
 	}
 }
 
+// sliceOp is a test [ldap.Operation] backed by a fixed message slice.
+type sliceOp struct {
+	msgs []ldap.Message
+	err  error
+}
+
+func (o *sliceOp) Recv() (ldap.Message, error) {
+	if len(o.msgs) == 0 {
+		if o.err != nil {
+			err := o.err
+			o.err = nil
+			return ldap.Message{}, err
+		}
+		return ldap.Message{}, io.EOF
+	}
+	msg := o.msgs[0]
+	o.msgs = o.msgs[1:]
+	return msg, nil
+}
+
+func (*sliceOp) Cancel(context.Context, ...ldap.Control) (ldap.Operation, error) {
+	return &sliceOp{}, nil
+}
+func (*sliceOp) Close() error { return nil }
+
 // respond returns a [ldap.RoundTripperFunc] that answers each request with res.
 func respond(res ldap.Result) ldap.RoundTripperFunc {
-	return ldap.RoundTripperFunc(func(_ context.Context, req ldap.Request, _ ...ldap.Control) iter.Seq2[ldap.Message, error] {
-		return func(yield func(ldap.Message, error) bool) {
-			w := &fakeResponseWriter{}
-			err := ldap.WriteResult(w, req, res)
-			yield(w.written[0], err)
+	return ldap.RoundTripperFunc(func(_ context.Context, req ldap.RequestOp, _ ...ldap.Control) (ldap.Operation, error) {
+		w := &fakeResponseWriter{}
+		if err := ldap.WriteResult(w, req, res); err != nil {
+			return nil, err
 		}
+		return &sliceOp{msgs: w.written}, nil
 	})
 }
 
@@ -85,8 +110,8 @@ func TestClient_Extended(t *testing.T) {
 	t.Parallel()
 
 	resp := &ldap.ExtendedResponse{Code: ldap.ResultOperationsError, Name: testExtOID, Value: []byte("pong")}
-	client := &ldap.Client{Transport: ldap.RoundTripperFunc(func(context.Context, ldap.Request, ...ldap.Control) iter.Seq2[ldap.Message, error] {
-		return func(yield func(ldap.Message, error) bool) { yield(ldap.Message{Op: resp}, nil) }
+	client := &ldap.Client{Transport: ldap.RoundTripperFunc(func(context.Context, ldap.RequestOp, ...ldap.Control) (ldap.Operation, error) {
+		return &sliceOp{msgs: []ldap.Message{{Op: resp}}}, nil
 	})}
 	req := &ldap.ExtendedRequest{Name: testExtOID}
 
@@ -136,12 +161,16 @@ func TestClient_Search(t *testing.T) {
 		client := &ldap.Client{Transport: dialClientSession(t, ln)}
 
 		var optCtrls []ldap.Control
-		s := client.Search(t.Context(), &ldap.SearchRequest{
+		s, err := client.Search(t.Context(), &ldap.SearchRequest{
 			Filter: &filter.Present{Attribute: "objectClass"},
 		},
 			ldap.WithControls(control.PagedResults{Size: 2}),
 			ldap.ResponseControls(&optCtrls),
 		)
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		defer s.Close()
 
 		entries, err := s.Collect()
 		if err != nil {
@@ -168,27 +197,26 @@ func TestClient_Search(t *testing.T) {
 		}
 	})
 
-	t.Run("Search does not call RoundTrip until consumed", func(t *testing.T) {
+	t.Run("Search sends request eagerly", func(t *testing.T) {
 		t.Parallel()
 		called := false
-		rt := ldap.RoundTripperFunc(func(_ context.Context, _ ldap.Request, _ ...ldap.Control) iter.Seq2[ldap.Message, error] {
+		rt := ldap.RoundTripperFunc(func(_ context.Context, _ ldap.RequestOp, _ ...ldap.Control) (ldap.Operation, error) {
 			called = true
-			return func(yield func(ldap.Message, error) bool) {
-				yield(ldap.Message{Op: &ldap.SearchResultDone{}}, nil)
-			}
+			return &sliceOp{msgs: []ldap.Message{{Op: &ldap.SearchResultDone{}}}}, nil
 		})
 		c := &ldap.Client{Transport: rt}
-		s := c.Search(t.Context(), &ldap.SearchRequest{
+		s, err := c.Search(t.Context(), &ldap.SearchRequest{
 			Filter: &filter.Present{Attribute: "objectClass"},
 		})
-		if called {
-			t.Fatal("Search() called RoundTrip before consumption")
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		defer s.Close()
+		if !called {
+			t.Fatal("Search() did not call RoundTrip")
 		}
 		if _, err := s.Collect(); err != nil {
 			t.Fatalf("Collect() error = %v", err)
-		}
-		if !called {
-			t.Fatal("Collect() did not call RoundTrip")
 		}
 	})
 
@@ -208,97 +236,19 @@ func TestClient_Search(t *testing.T) {
 		ln := startServer(t, &ldap.Server{Handler: mux})
 		client := &ldap.Client{Transport: dialClientSession(t, ln)}
 
-		entries, err := client.Search(t.Context(), &ldap.SearchRequest{
+		s, err := client.Search(t.Context(), &ldap.SearchRequest{
 			Filter: &filter.Present{Attribute: "objectClass"},
-		}).Collect()
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		entries, err := s.Collect()
 		ldapErr, ok := errors.AsType[*ldap.Error](err)
 		if !ok || ldapErr.Code != ldap.ResultSizeLimitExceeded {
 			t.Fatalf("Collect() error = %v, want ResultSizeLimitExceeded", err)
 		}
 		if len(entries) != 2 || entries[0].ObjectName != "cn=1" || entries[1].ObjectName != "cn=2" {
 			t.Fatalf("partial entries = %+v, want [cn=1 cn=2]", entries)
-		}
-	})
-
-	t.Run("Messages preserves wire order, intermediate responses, and per-entry controls", func(t *testing.T) {
-		t.Parallel()
-		entryCtrl := ldap.Control{Type: "1.2.3.4.1", Value: []byte("sync")}
-		interCtrl := ldap.Control{Type: "1.2.3.4.2"}
-
-		mux := &ldap.ServeMux{}
-		mux.HandleSearch(func(ctx context.Context, w ldap.SearchWriter, _ *ldap.SearchRequest) error {
-			if err := w.WriteEntry(&ldap.SearchResultEntry{ObjectName: "cn=one"}, entryCtrl); err != nil {
-				return err
-			}
-			if err := ldap.WriteIntermediate(ctx, &ldap.IntermediateResponse{
-				Name:  "1.2.3.4.3",
-				Value: []byte("info"),
-			}, interCtrl); err != nil {
-				return err
-			}
-			return nil
-		})
-
-		ln := startServer(t, &ldap.Server{Handler: mux})
-		client := &ldap.Client{Transport: dialClientSession(t, ln)}
-
-		var kinds []string
-		for msg, err := range client.Search(t.Context(), &ldap.SearchRequest{
-			Filter: &filter.Present{Attribute: "objectClass"},
-		}).Messages() {
-			if err != nil {
-				t.Fatalf("Messages() error = %v", err)
-			}
-			switch op := msg.Op.(type) {
-			case *ldap.SearchResultEntry:
-				kinds = append(kinds, "entry:"+op.ObjectName)
-				if len(msg.Controls) != 1 || msg.Controls[0].Type != entryCtrl.Type {
-					t.Fatalf("entry controls = %+v, want [%+v]", msg.Controls, entryCtrl)
-				}
-			case *ldap.IntermediateResponse:
-				kinds = append(kinds, "inter:"+string(op.Name))
-				if len(msg.Controls) != 1 || msg.Controls[0].Type != interCtrl.Type {
-					t.Fatalf("intermediate controls = %+v, want [%+v]", msg.Controls, interCtrl)
-				}
-			case *ldap.SearchResultDone:
-				kinds = append(kinds, "done")
-			default:
-				t.Fatalf("unexpected message %T", op)
-			}
-		}
-		want := []string{"entry:cn=one", "inter:1.2.3.4.3", "done"}
-		if !slices.Equal(kinds, want) {
-			t.Fatalf("Messages() sequence = %v, want %v", kinds, want)
-		}
-	})
-
-	t.Run("Messages does not yield context error after SearchResultDone", func(t *testing.T) {
-		t.Parallel()
-		mux := &ldap.ServeMux{}
-		mux.HandleSearch(func(_ context.Context, w ldap.SearchWriter, _ *ldap.SearchRequest) error {
-			return w.WriteEntry(&ldap.SearchResultEntry{ObjectName: "cn=one"})
-		})
-
-		ln := startServer(t, &ldap.Server{Handler: mux})
-		client := &ldap.Client{Transport: dialClientSession(t, ln)}
-
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-
-		var gotDone bool
-		for msg, err := range client.Search(ctx, &ldap.SearchRequest{
-			Filter: &filter.Present{Attribute: "objectClass"},
-		}).Messages() {
-			if err != nil {
-				t.Fatalf("Messages() unexpected error = %v", err)
-			}
-			if _, ok := msg.Op.(*ldap.SearchResultDone); ok {
-				gotDone = true
-				cancel()
-			}
-		}
-		if !gotDone {
-			t.Fatal("Messages() did not yield SearchResultDone")
 		}
 	})
 }
@@ -312,9 +262,9 @@ func (failingControlMarshaler) MarshalControl() (ldap.Control, error) {
 func TestClient_InvalidControl(t *testing.T) {
 	t.Parallel()
 
-	client := &ldap.Client{Transport: ldap.RoundTripperFunc(func(context.Context, ldap.Request, ...ldap.Control) iter.Seq2[ldap.Message, error] {
+	client := &ldap.Client{Transport: ldap.RoundTripperFunc(func(context.Context, ldap.RequestOp, ...ldap.Control) (ldap.Operation, error) {
 		t.Error("RoundTrip was called")
-		return func(func(ldap.Message, error) bool) {}
+		return &sliceOp{}, nil
 	})}
 	if err := client.Add(t.Context(), &ldap.AddRequest{}, ldap.WithControls(failingControlMarshaler{})); err == nil {
 		t.Error("Add() error = nil, want non-nil")
@@ -324,23 +274,25 @@ func TestClient_InvalidControl(t *testing.T) {
 func TestClient_InvalidResponses(t *testing.T) {
 	t.Parallel()
 
-	tests := map[string]iter.Seq2[ldap.Message, error]{
-		"Missing": func(func(ldap.Message, error) bool) {},
-		"WrongType": func(yield func(ldap.Message, error) bool) {
-			yield(ldap.Message{Op: &ldap.DelResponse{}}, nil)
-		},
+	tests := map[string][]ldap.Message{
+		"Missing":   nil,
+		"WrongType": {{Op: &ldap.DelResponse{}}},
 	}
-	for name, responses := range tests {
+	for name, msgs := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			client := &ldap.Client{Transport: ldap.RoundTripperFunc(func(context.Context, ldap.Request, ...ldap.Control) iter.Seq2[ldap.Message, error] {
-				return responses
+			client := &ldap.Client{Transport: ldap.RoundTripperFunc(func(context.Context, ldap.RequestOp, ...ldap.Control) (ldap.Operation, error) {
+				return &sliceOp{msgs: slices.Clone(msgs)}, nil
 			})}
 			if err := client.Add(t.Context(), &ldap.AddRequest{}); err == nil {
 				t.Error("Add() error = nil, want non-nil")
 			}
-			if _, err := client.Search(t.Context(), &ldap.SearchRequest{}).Collect(); err == nil {
-				t.Error("Search() error = nil, want non-nil")
+			s, err := client.Search(t.Context(), &ldap.SearchRequest{})
+			if err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			if _, err := s.Collect(); err == nil {
+				t.Error("Collect() error = nil, want non-nil")
 			}
 		})
 	}
@@ -349,49 +301,104 @@ func TestClient_InvalidResponses(t *testing.T) {
 func TestClient_Do(t *testing.T) {
 	t.Parallel()
 
-	mux := &ldap.ServeMux{}
-	mux.HandleExtended("1.2.3.4.55", func(ctx context.Context, _ *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
-		if _, ok, err := ldap.LookupControl[control.ManageDsaIT](ldap.RequestControls(ctx)); err != nil || !ok {
-			return nil, ldap.Errorf(ldap.ResultProtocolError, "missing control")
-		}
-		if err := ldap.WriteIntermediate(ctx, &ldap.IntermediateResponse{
-			Name:  "1.2.3.4.56",
-			Value: []byte("part-1"),
-		}); err != nil {
-			return nil, err
-		}
-		ldap.AddResponseControl(ctx, ldap.Control{Type: "1.2.3.4.57"})
-		return &ldap.ExtendedResponse{Name: "1.2.3.4.55", Value: []byte("done")}, nil
-	}, ldap.SupportedControls(control.OIDManageDsaIT))
+	t.Run("IntermediateAndControls", func(t *testing.T) {
+		t.Parallel()
+		mux := &ldap.ServeMux{}
+		mux.HandleExtended("1.2.3.4.55", func(ctx context.Context, _ *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
+			if _, ok, err := ldap.LookupControl[control.ManageDsaIT](ldap.RequestControls(ctx)); err != nil || !ok {
+				return nil, ldap.Errorf(ldap.ResultProtocolError, "missing control")
+			}
+			if err := ldap.WriteIntermediate(ctx, &ldap.IntermediateResponse{
+				Name:  "1.2.3.4.56",
+				Value: []byte("part-1"),
+			}); err != nil {
+				return nil, err
+			}
+			ldap.AddResponseControl(ctx, ldap.Control{Type: "1.2.3.4.57"})
+			return &ldap.ExtendedResponse{Name: "1.2.3.4.55", Value: []byte("done")}, nil
+		}, ldap.SupportedControls(control.OIDManageDsaIT))
 
-	ln := startServer(t, &ldap.Server{Handler: mux})
-	client := &ldap.Client{Transport: dialClientSession(t, ln)}
+		ln := startServer(t, &ldap.Server{Handler: mux})
+		client := &ldap.Client{Transport: dialClientSession(t, ln)}
 
-	var respCtrls []ldap.Control
-	var kinds []string
-	for msg, err := range client.Do(t.Context(),
-		&ldap.ExtendedRequest{Name: "1.2.3.4.55"},
-		ldap.WithControls(control.ManageDsaIT{Critical: true}),
-		ldap.ResponseControls(&respCtrls),
-	) {
+		var respCtrls []ldap.Control
+		op, err := client.Do(t.Context(),
+			&ldap.ExtendedRequest{Name: "1.2.3.4.55"},
+			ldap.WithControls(control.ManageDsaIT{Critical: true}),
+			ldap.ResponseControls(&respCtrls),
+		)
 		if err != nil {
 			t.Fatalf("Do() error = %v", err)
 		}
-		switch op := msg.Op.(type) {
-		case *ldap.IntermediateResponse:
-			kinds = append(kinds, "inter:"+string(op.Value))
-		case *ldap.ExtendedResponse:
-			kinds = append(kinds, "ext:"+string(op.Value))
-		default:
-			t.Fatalf("unexpected message %T", op)
+		defer op.Close()
+
+		var kinds []string
+		for {
+			msg, err := op.Recv()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Recv() error = %v", err)
+			}
+			switch op := msg.Op.(type) {
+			case *ldap.IntermediateResponse:
+				kinds = append(kinds, "inter:"+string(op.Value))
+			case *ldap.ExtendedResponse:
+				kinds = append(kinds, "ext:"+string(op.Value))
+			default:
+				t.Fatalf("unexpected message %T", op)
+			}
 		}
-	}
-	if want := []string{"inter:part-1", "ext:done"}; !slices.Equal(kinds, want) {
-		t.Fatalf("Do() sequence = %v, want %v", kinds, want)
-	}
-	if len(respCtrls) != 1 || respCtrls[0].Type != "1.2.3.4.57" {
-		t.Fatalf("ResponseControls = %+v, want [1.2.3.4.57]", respCtrls)
-	}
+		if want := []string{"inter:part-1", "ext:done"}; !slices.Equal(kinds, want) {
+			t.Fatalf("Do() sequence = %v, want %v", kinds, want)
+		}
+		if len(respCtrls) != 1 || respCtrls[0].Type != "1.2.3.4.57" {
+			t.Fatalf("ResponseControls = %+v, want [1.2.3.4.57]", respCtrls)
+		}
+	})
+
+	t.Run("RecvReturnsEOFAfterFinalEvenIfCtxCanceled", func(t *testing.T) {
+		t.Parallel()
+		entryCtrl := ldap.Control{Type: "1.2.3.4.1", Value: []byte("sync")}
+		mux := &ldap.ServeMux{}
+		mux.HandleSearch(func(_ context.Context, w ldap.SearchWriter, _ *ldap.SearchRequest) error {
+			return w.WriteEntry(&ldap.SearchResultEntry{ObjectName: "cn=one"}, entryCtrl)
+		})
+
+		ln := startServer(t, &ldap.Server{Handler: mux})
+		client := &ldap.Client{Transport: dialClientSession(t, ln)}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		op, err := client.Do(ctx, &ldap.SearchRequest{
+			Filter: &filter.Present{Attribute: "objectClass"},
+		})
+		if err != nil {
+			t.Fatalf("Do() error = %v", err)
+		}
+		defer op.Close()
+
+		msg1, err := op.Recv()
+		if err != nil {
+			t.Fatalf("first Recv() error = %v", err)
+		}
+		if len(msg1.Controls) != 1 || msg1.Controls[0].Type != entryCtrl.Type {
+			t.Fatalf("entry controls = %+v, want [%+v]", msg1.Controls, entryCtrl)
+		}
+		msg2, err := op.Recv()
+		if err != nil {
+			t.Fatalf("second Recv() error = %v", err)
+		}
+		if _, ok := msg2.Op.(*ldap.SearchResultDone); !ok {
+			t.Fatalf("second Recv() op = %T, want *SearchResultDone", msg2.Op)
+		}
+		cancel()
+		if _, err := op.Recv(); !errors.Is(err, io.EOF) {
+			t.Fatalf("third Recv() after cancel error = %v, want io.EOF", err)
+		}
+	})
 }
 
 // succeed is an [ldap.HandlerFunc] that sends [ldap.ResultSuccess] for each
@@ -400,7 +407,7 @@ func succeed(_ context.Context, w ldap.ResponseWriter, msg ldap.Message) {
 	_ = ldap.WriteResult(w, msg.Op, ldap.Result{Code: ldap.ResultSuccess})
 }
 
-func TestTransport_LazyDialAndReuse(t *testing.T) {
+func TestTransport_DialAndReuse(t *testing.T) {
 	t.Parallel()
 
 	var got []string
@@ -426,9 +433,8 @@ func TestTransport_LazyDialAndReuse(t *testing.T) {
 	}
 	defer tr.Close()
 
-	_ = tr.RoundTrip(t.Context(), &ldap.DelRequest{Entry: "cn=a"})
 	if dials != 0 {
-		t.Fatalf("dials before iteration = %d, want 0", dials)
+		t.Fatalf("dials before first RoundTrip = %d, want 0", dials)
 	}
 
 	client := &ldap.Client{Transport: tr}
@@ -488,7 +494,7 @@ func TestTransport_OnConnectFailure(t *testing.T) {
 func TestTransport_RejectedRequests(t *testing.T) {
 	t.Parallel()
 
-	tests := map[string]ldap.Request{
+	tests := map[string]ldap.RequestOp{
 		"Bind":     &ldap.BindRequest{Version: 3},
 		"Unbind":   &ldap.UnbindRequest{},
 		"Abandon":  &ldap.AbandonRequest{MessageID: 1},
@@ -509,12 +515,8 @@ func TestTransport_RejectedRequests(t *testing.T) {
 			}
 			defer tr.Close()
 
-			var gotErr error
-			for _, err := range tr.RoundTrip(t.Context(), req) {
-				gotErr = err
-			}
-			if gotErr == nil {
-				t.Errorf("RoundTrip(%T) error = nil, want non-nil", req)
+			if _, err := tr.RoundTrip(t.Context(), req); !errors.Is(err, ldap.ErrUnsupportedRequest) {
+				t.Errorf("RoundTrip(%T) error = %v, want ErrUnsupportedRequest", req, err)
 			}
 		})
 	}
@@ -749,6 +751,47 @@ func TestTransport_IdleTimeout(t *testing.T) {
 				t.Fatalf("Del() error = %v", err)
 			}
 		}
+	})
+
+	t.Run("UserOnIdleChained", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
+
+			var dials, userIdleCalls atomic.Int32
+			tr := &ldap.Transport{
+				URL: "ldap://example.com",
+				Dialer: &ldap.Dialer{
+					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						dials.Add(1)
+						return ln.DialContext(ctx, network, addr)
+					},
+					OnIdle: func(*ldap.ClientSession) {
+						userIdleCalls.Add(1)
+					},
+				},
+				IdleTimeout: 5 * time.Second,
+			}
+			defer tr.Close()
+			client := &ldap.Client{Transport: tr}
+
+			if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+				t.Fatalf("first Del() error = %v", err)
+			}
+			synctest.Wait()
+			if got := userIdleCalls.Load(); got == 0 {
+				t.Fatal("user Dialer.OnIdle was not called")
+			}
+
+			time.Sleep(6 * time.Second)
+			synctest.Wait()
+			if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+				t.Fatalf("second Del() error = %v", err)
+			}
+			if got := dials.Load(); got != 2 {
+				t.Fatalf("dials = %d, want 2 (idle timeout should still close session)", got)
+			}
+		})
 	})
 }
 
@@ -1607,25 +1650,34 @@ func TestClientSession_StartTLS(t *testing.T) {
 			t.Fatalf("Del after invalid StartTLS config error = %v", err)
 		}
 	})
+}
 
-	t.Run("StartTLS via RoundTrip rejected", func(t *testing.T) {
-		t.Parallel()
-		clientConn, serverConn := net.Pipe()
-		sess, err := ldap.NewClientSession(t.Context(), clientConn, nil)
-		if err != nil {
-			t.Fatalf("NewClientSession() error = %v", err)
-		}
-		defer sess.Close()
-		defer serverConn.Close()
+func TestClientSession_RejectedRequests(t *testing.T) {
+	t.Parallel()
 
-		var gotErr error
-		for _, err := range sess.RoundTrip(t.Context(), &ldap.ExtendedRequest{Name: ldap.OIDStartTLS}) {
-			gotErr = err
-		}
-		if gotErr == nil {
-			t.Fatal("RoundTrip(StartTLS) error = nil, want error")
-		}
-	})
+	tests := map[string]ldap.RequestOp{
+		"Bind":     &ldap.BindRequest{Version: 3},
+		"Unbind":   &ldap.UnbindRequest{},
+		"Abandon":  &ldap.AbandonRequest{MessageID: 1},
+		"StartTLS": &ldap.ExtendedRequest{Name: ldap.OIDStartTLS},
+		"Cancel":   &ldap.ExtendedRequest{Name: ldap.OIDCancel},
+	}
+	for name, req := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			clientConn, serverConn := net.Pipe()
+			sess, err := ldap.NewClientSession(t.Context(), clientConn, nil)
+			if err != nil {
+				t.Fatalf("NewClientSession() error = %v", err)
+			}
+			defer sess.Close()
+			defer serverConn.Close()
+
+			if _, err := sess.RoundTrip(t.Context(), req); !errors.Is(err, ldap.ErrUnsupportedRequest) {
+				t.Errorf("RoundTrip(%T) error = %v, want ErrUnsupportedRequest", req, err)
+			}
+		})
+	}
 }
 
 func TestClientSession_AbandonOnCancelAndEarlyBreak(t *testing.T) {
@@ -1687,10 +1739,14 @@ func TestClientSession_AbandonOnCancelAndEarlyBreak(t *testing.T) {
 		sess := dialClientSession(t, ln)
 		client := &ldap.Client{Transport: sess}
 
-		var got []string
-		for entry, err := range client.Search(t.Context(), &ldap.SearchRequest{
+		s, err := client.Search(t.Context(), &ldap.SearchRequest{
 			Filter: &filter.Present{Attribute: "objectClass"},
-		}).Entries() {
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		var got []string
+		for entry, err := range s.Entries() {
 			if err != nil {
 				t.Fatalf("Entries() error = %v", err)
 			}
@@ -1834,9 +1890,13 @@ func TestClientSession_MaxMessageSize(t *testing.T) {
 	defer sess.Close()
 
 	client := &ldap.Client{Transport: sess}
-	_, err = client.Search(t.Context(), &ldap.SearchRequest{
+	s, err := client.Search(t.Context(), &ldap.SearchRequest{
 		Filter: &filter.Present{Attribute: "objectClass"},
-	}).Collect()
+	})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	_, err = s.Collect()
 	if !errors.Is(err, ldap.ErrMessageTooLarge) {
 		t.Fatalf("Search() error = %v, want ErrMessageTooLarge", err)
 	}
@@ -1853,56 +1913,17 @@ func TestClientSession_EncodeErrorKeepsSessionOpen(t *testing.T) {
 	sess := dialClientSession(t, ln)
 	client := &ldap.Client{Transport: sess}
 
-	// SearchRequest with nil Filter fails BER encoding.
-	_, err := client.Search(t.Context(), &ldap.SearchRequest{}).Collect()
-	if _, ok := errors.AsType[*ldap.EncodeError](err); !ok {
-		t.Fatalf("Search(nil filter) error = %v, want *EncodeError", err)
+	// SearchRequest with nil Filter fails BER encoding before sending.
+	if op, err := sess.RoundTrip(t.Context(), &ldap.SearchRequest{}); err == nil {
+		t.Fatal("RoundTrip(nil filter) error = nil, want *EncodeError")
+	} else if _, ok := errors.AsType[*ldap.EncodeError](err); !ok || op != nil {
+		t.Fatalf("RoundTrip(nil filter) = (%#v, %v), want (nil, *EncodeError)", op, err)
 	}
 
 	// Session must remain usable after an EncodeError.
 	if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
 		t.Fatalf("Del after EncodeError error = %v", err)
 	}
-}
-
-func TestClientSession_RoundTripSpecialRequests(t *testing.T) {
-	t.Parallel()
-
-	t.Run("AbandonRequest yields nothing and keeps session open", func(t *testing.T) {
-		t.Parallel()
-		ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
-		sess := dialClientSession(t, ln)
-
-		for msg, err := range sess.RoundTrip(t.Context(), &ldap.AbandonRequest{MessageID: 999}) {
-			t.Fatalf("RoundTrip(Abandon) yielded (%+v, %v), want nothing", msg, err)
-		}
-
-		client := &ldap.Client{Transport: sess}
-		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
-			t.Fatalf("Del after Abandon error = %v", err)
-		}
-	})
-
-	t.Run("UnbindRequest closes session and yields nothing", func(t *testing.T) {
-		t.Parallel()
-		unbindSeen := make(chan struct{})
-		mux := &ldap.ServeMux{}
-		mux.HandleUnbind(func(_ context.Context, _ *ldap.UnbindRequest) {
-			close(unbindSeen)
-		})
-		ln := startServer(t, &ldap.Server{Handler: mux})
-		sess := dialClientSession(t, ln)
-
-		for msg, err := range sess.RoundTrip(t.Context(), &ldap.UnbindRequest{}) {
-			t.Fatalf("RoundTrip(Unbind) yielded (%+v, %v), want nothing", msg, err)
-		}
-		<-unbindSeen
-		select {
-		case <-sess.Context().Done():
-		default:
-			t.Fatal("session Context not closed after RoundTrip(Unbind)")
-		}
-	})
 }
 
 func TestClientSession_NestedOpDuringSearch(t *testing.T) {
@@ -1927,10 +1948,14 @@ func TestClientSession_NestedOpDuringSearch(t *testing.T) {
 	ln := startServer(t, &ldap.Server{Handler: mux})
 	client := &ldap.Client{Transport: dialClientSession(t, ln)}
 
-	var count int
-	for entry, err := range client.Search(t.Context(), &ldap.SearchRequest{
+	s, err := client.Search(t.Context(), &ldap.SearchRequest{
 		Filter: &filter.Present{Attribute: "objectClass"},
-	}).Entries() {
+	})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	var count int
+	for entry, err := range s.Entries() {
 		if err != nil {
 			t.Fatalf("Entries() error at %d = %v", count, err)
 		}
@@ -2072,7 +2097,7 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 			go func() { err1Ch <- client.Del(ctx1, &ldap.DelRequest{Entry: "cn=a"}) }()
 			synctest.Wait()
 
-			// Second call with short timeout waiting on writeSem must fail with DeadlineExceeded.
+			// Second call with short timeout waiting to write must fail with DeadlineExceeded.
 			ctx2, cancel2 := context.WithTimeout(t.Context(), 50*time.Millisecond)
 			defer cancel2()
 			err2 := client.Del(ctx2, &ldap.DelRequest{Entry: "cn=b"})
@@ -2084,27 +2109,6 @@ func TestClientSession_WriteCancelAndLockContention(t *testing.T) {
 			cancel1()
 			if err1 := <-err1Ch; !errors.Is(err1, context.Canceled) {
 				t.Fatalf("first Del error = %v, want context.Canceled", err1)
-			}
-		})
-	})
-
-	t.Run("write deadline returns context.DeadlineExceeded", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			clientConn, serverConn := net.Pipe()
-			sess, err := ldap.NewClientSession(t.Context(), clientConn, nil)
-			if err != nil {
-				t.Fatalf("NewClientSession() error = %v", err)
-			}
-			defer sess.Close()
-			defer serverConn.Close()
-			client := &ldap.Client{Transport: sess}
-
-			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-			defer cancel()
-			err = client.Del(ctx, &ldap.DelRequest{Entry: "cn=a"})
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("Del error = %v, want context.DeadlineExceeded", err)
 			}
 		})
 	})
@@ -2272,11 +2276,15 @@ func TestClientSession_CancelStopsQueuedSearch(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
+	s, err := client.Search(ctx, &ldap.SearchRequest{
+		Filter: &filter.Present{Attribute: "objectClass"},
+	})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
 	var seen int
 	var gotErr error
-	for _, err := range client.Search(ctx, &ldap.SearchRequest{
-		Filter: &filter.Present{Attribute: "objectClass"},
-	}).Entries() {
+	for _, err := range s.Entries() {
 		if err != nil {
 			gotErr = err
 			break
@@ -2309,13 +2317,9 @@ func TestClientSession_CanceledBeforeWriteKeepsSessionOpen(t *testing.T) {
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	// Already-canceled AbandonRequest must not close the session.
-	var abandonErr error
-	for _, err := range sess.RoundTrip(canceled, &ldap.AbandonRequest{MessageID: 42}) {
-		abandonErr = err
-	}
-	if !errors.Is(abandonErr, context.Canceled) {
-		t.Fatalf("RoundTrip(Abandon, canceled) error = %v, want context.Canceled", abandonErr)
+	// Already-canceled RoundTrip must return a nil Operation and not close the session.
+	if op, err := sess.RoundTrip(canceled, &ldap.DelRequest{Entry: "cn=a"}); !errors.Is(err, context.Canceled) || op != nil {
+		t.Fatalf("RoundTrip(Del, canceled) = (%#v, %v), want (nil, context.Canceled)", op, err)
 	}
 
 	// Already-canceled StartTLS must not close the session.
@@ -2467,4 +2471,747 @@ func (w *netConnWrapper) NetConn() net.Conn { return w.Conn }
 func (w *netConnWrapper) Close() error {
 	w.closed.Store(true)
 	return w.Conn.Close()
+}
+
+func TestOperation_Cancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SearchAndCompletionRace", func(t *testing.T) {
+		t.Parallel()
+
+		searchStarted := make(chan struct{})
+		delStarted := make(chan struct{})
+		releaseDel := make(chan struct{})
+
+		var mux ldap.ServeMux
+		mux.HandleSearch(func(ctx context.Context, _ ldap.SearchWriter, _ *ldap.SearchRequest) error {
+			close(searchStarted)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		mux.HandleDel(func(_ context.Context, _ *ldap.DelRequest) error {
+			close(delStarted)
+			<-releaseDel
+			return nil
+		})
+		mux.HandleExtended(ext.OIDCancel, ext.Cancel)
+
+		ln := startServer(t, &ldap.Server{Handler: &mux})
+		client := &ldap.Client{Transport: dialClientSession(t, ln)}
+
+		// Search.Cancel cancels the search and delivers ResultCanceled.
+		s, err := client.Search(t.Context(), &ldap.SearchRequest{
+			Filter: &filter.Present{Attribute: "objectClass"},
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		defer s.Close()
+
+		searchErrCh := make(chan error, 1)
+		go func() {
+			_, err := s.Collect()
+			searchErrCh <- err
+		}()
+		<-searchStarted
+		if err := s.Cancel(t.Context()); err != nil {
+			t.Fatalf("Search.Cancel() error = %v, want nil", err)
+		}
+		if ldapErr, ok := errors.AsType[*ldap.Error](<-searchErrCh); !ok || ldapErr.Code != ldap.ResultCanceled {
+			t.Fatalf("Search.Collect() error = %#v, want ResultCanceled", ldapErr)
+		}
+
+		// Operation.Cancel on a handler that completes normally returns
+		// ResultTooLate (locally or from the server) while Recv delivers
+		// ResultSuccess.
+		op, err := client.Do(t.Context(), &ldap.DelRequest{Entry: "cn=x"})
+		if err != nil {
+			t.Fatalf("Do(Del) error = %v", err)
+		}
+		defer op.Close()
+		<-delStarted
+
+		type cancelResult struct {
+			op  ldap.Operation
+			err error
+		}
+		cancelCh := make(chan cancelResult, 1)
+		go func() {
+			cop, err := op.Cancel(t.Context())
+			cancelCh <- cancelResult{op: cop, err: err}
+		}()
+		close(releaseDel)
+
+		msg, err := op.Recv()
+		if err != nil {
+			t.Fatalf("Recv() error = %v", err)
+		}
+		if dr, ok := msg.Op.(*ldap.DelResponse); !ok || dr.Code != ldap.ResultSuccess {
+			t.Fatalf("Recv() op = %#v, want DelResponse(success)", msg.Op)
+		}
+		res := <-cancelCh
+		if res.err != nil {
+			if res.op != nil {
+				t.Fatalf("Cancel() returned non-nil op with error %v", res.err)
+			}
+			if ldapErr, ok := errors.AsType[*ldap.Error](res.err); !ok || ldapErr.Code != ldap.ResultTooLate {
+				t.Fatalf("Cancel() error = %#v, want ResultTooLate", res.err)
+			}
+		} else {
+			defer res.op.Close()
+			cmsg, err := res.op.Recv()
+			if err != nil {
+				t.Fatalf("cancelOp.Recv() error = %v", err)
+			}
+			if extResp, ok := cmsg.Op.(*ldap.ExtendedResponse); !ok || (extResp.Code != ldap.ResultTooLate && extResp.Code != ldap.ResultNoSuchOperation) {
+				t.Fatalf("cancelOp.Recv() op = %#v, want ExtendedResponse(tooLate or noSuchOperation)", cmsg.Op)
+			}
+		}
+	})
+
+	t.Run("WhileBindWaiting", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			searchStarted := make(chan struct{})
+			var mux ldap.ServeMux
+			mux.HandleSearch(func(ctx context.Context, _ ldap.SearchWriter, _ *ldap.SearchRequest) error {
+				close(searchStarted)
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			mux.HandleBind(func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+				return &ldap.BindResponse{}, nil
+			})
+			mux.HandleExtended(ext.OIDCancel, ext.Cancel)
+
+			ln := startServer(t, &ldap.Server{Handler: &mux})
+			sess := dialClientSession(t, ln)
+			client := &ldap.Client{Transport: sess}
+
+			s, err := client.Search(t.Context(), &ldap.SearchRequest{
+				Filter: &filter.Present{Attribute: "objectClass"},
+			})
+			if err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			defer s.Close()
+			<-searchStarted
+
+			// Queue a Bind that waits for Search to finish.
+			bindErrCh := make(chan error, 1)
+			go func() { bindErrCh <- sess.SimpleBind(t.Context(), "", nil) }()
+			synctest.Wait()
+
+			// Cancel must not deadlock behind the waiting Bind.
+			if err := s.Cancel(t.Context()); err != nil {
+				t.Fatalf("Search.Cancel() error = %v, want nil", err)
+			}
+			if _, err := s.Collect(); err == nil {
+				t.Fatal("Search.Collect() error = nil, want ResultCanceled")
+			} else if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultCanceled {
+				t.Fatalf("Search.Collect() error = %#v, want ResultCanceled", err)
+			}
+			if err := <-bindErrCh; err != nil {
+				t.Fatalf("SimpleBind() error = %v, want nil", err)
+			}
+		})
+	})
+
+	t.Run("LocalGuardsWithoutSending", func(t *testing.T) {
+		t.Parallel()
+
+		var cancelCount atomic.Int32
+		var mux ldap.ServeMux
+		mux.HandleDel(func(context.Context, *ldap.DelRequest) error { return nil })
+		mux.HandleBind(func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+			return &ldap.BindResponse{}, nil
+		})
+		mux.HandleExtended(ext.OIDCancel, func(ctx context.Context, req *ext.CancelRequest) (*ext.CancelResponse, error) {
+			cancelCount.Add(1)
+			return ext.Cancel(ctx, req)
+		})
+
+		ln := startServer(t, &ldap.Server{Handler: &mux})
+		sess := dialClientSession(t, ln)
+
+		// Cancel after final response returns ResultTooLate without sending.
+		op, err := sess.RoundTrip(t.Context(), &ldap.DelRequest{Entry: "cn=a"})
+		if err != nil {
+			t.Fatalf("RoundTrip(Del) error = %v", err)
+		}
+		if _, err := op.Recv(); err != nil {
+			t.Fatalf("Recv() error = %v", err)
+		}
+		if cop, err := op.Cancel(t.Context()); cop != nil || err == nil {
+			t.Fatalf("Cancel(completed) = (%v, %v), want (nil, ResultTooLate)", cop, err)
+		} else if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultTooLate {
+			t.Fatalf("Cancel(completed) error = %#v, want ResultTooLate", err)
+		}
+		_ = op.Close()
+
+		// Cancel after Close returns ResultTooLate without sending.
+		op2, err := sess.RoundTrip(t.Context(), &ldap.DelRequest{Entry: "cn=b"})
+		if err != nil {
+			t.Fatalf("RoundTrip(Del) error = %v", err)
+		}
+		_ = op2.Close()
+		if cop, err := op2.Cancel(t.Context()); cop != nil || err == nil {
+			t.Fatalf("Cancel(closed) = (%v, %v), want (nil, ResultTooLate)", cop, err)
+		} else if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultTooLate {
+			t.Fatalf("Cancel(closed) error = %#v, want ResultTooLate", err)
+		}
+
+		if got := cancelCount.Load(); got != 0 {
+			t.Errorf("server received %d Cancel requests, want 0", got)
+		}
+	})
+
+	t.Run("ContextTimeoutNotAbandonedAndReleasesLock", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			defer serverConn.Close()
+			srv := ldap.NewConn(serverConn)
+			var srvWriteMu sync.Mutex
+			srvWrite := func(msg ldap.Message) {
+				srvWriteMu.Lock()
+				defer srvWriteMu.Unlock()
+				_ = srv.WriteMessage(msg)
+			}
+
+			searchReqID := make(chan ldap.MessageID, 1)
+			cancelReqID := make(chan ldap.MessageID, 1)
+			releaseCancelResp := make(chan struct{})
+			defer close(releaseCancelResp)
+			var abandonedCancel atomic.Bool
+
+			go func() {
+				var cID ldap.MessageID
+				for {
+					msg, err := srv.ReadMessage()
+					if err != nil {
+						return
+					}
+					switch op := msg.Op.(type) {
+					case *ldap.SearchRequest:
+						searchReqID <- msg.ID
+					case *ldap.ExtendedRequest:
+						if op.Name == ldap.OIDCancel {
+							cID = msg.ID
+							cancelReqID <- msg.ID
+							go func(id ldap.MessageID) {
+								<-releaseCancelResp
+								srvWrite(ldap.Message{
+									ID: id,
+									Op: &ldap.ExtendedResponse{Code: ldap.ResultSuccess},
+								})
+							}(msg.ID)
+						}
+					case *ldap.AbandonRequest:
+						if op.MessageID == cID {
+							abandonedCancel.Store(true)
+						}
+					case *ldap.BindRequest:
+						srvWrite(ldap.Message{ID: msg.ID, Op: &ldap.BindResponse{}})
+					}
+				}
+			}()
+
+			sess, err := ldap.NewClientSession(t.Context(), clientConn, nil)
+			if err != nil {
+				t.Fatalf("NewClientSession() error = %v", err)
+			}
+			defer sess.Close()
+
+			op, err := sess.RoundTrip(t.Context(), &ldap.SearchRequest{
+				Filter: &filter.Present{Attribute: "objectClass"},
+			})
+			if err != nil {
+				t.Fatalf("RoundTrip(Search) error = %v", err)
+			}
+			defer op.Close()
+			sID := <-searchReqID
+
+			// Cancel times out before the server replies.
+			shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			cancelOp, err := op.Cancel(shortCtx)
+			if err != nil {
+				t.Fatalf("Cancel(shortCtx) error = %v", err)
+			}
+			// Canceling a cancel operation is forbidden locally without sending.
+			if nested, err := cancelOp.Cancel(t.Context()); nested != nil || err == nil {
+				t.Fatalf("cancelOp.Cancel() = (%v, %v), want (nil, ResultCannotCancel)", nested, err)
+			} else if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultCannotCancel {
+				t.Fatalf("cancelOp.Cancel() error = %#v, want ResultCannotCancel", err)
+			}
+			if _, err := cancelOp.Recv(); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("cancelOp.Recv() error = %v, want context.DeadlineExceeded", err)
+			}
+			// Closing cancelOp early must neither send Abandon nor let Bind run
+			// before CancelResponse arrives.
+			if err := cancelOp.Close(); err != nil {
+				t.Fatalf("cancelOp.Close() error = %v", err)
+			}
+			<-cancelReqID
+			synctest.Wait()
+
+			if abandonedCancel.Load() {
+				t.Fatal("client sent AbandonRequest for timed-out Cancel")
+			}
+
+			// Server finishes the search; Bind must still wait until CancelResponse arrives.
+			srvWrite(ldap.Message{
+				ID: sID,
+				Op: &ldap.SearchResultDone{Code: ldap.ResultCanceled},
+			})
+			bindErrCh := make(chan error, 1)
+			go func() { bindErrCh <- sess.SimpleBind(t.Context(), "", nil) }()
+			synctest.Wait()
+
+			select {
+			case err := <-bindErrCh:
+				t.Fatalf("Bind completed before CancelResponse arrived: %v", err)
+			default:
+			}
+
+			// Once CancelResponse arrives, Bind finishes.
+			releaseCancelResp <- struct{}{}
+			if err := <-bindErrCh; err != nil {
+				t.Fatalf("SimpleBind() error = %v, want nil", err)
+			}
+		})
+	})
+
+	t.Run("Controls", func(t *testing.T) {
+		t.Parallel()
+
+		reqCtrl := ldap.Control{Type: "1.2.3.4.1", Critical: true, Value: []byte("req")}
+		respCtrl := ldap.Control{Type: "1.2.3.4.2", Value: []byte("resp")}
+
+		searchStarted := make(chan struct{}, 2)
+		releaseSearch := make(chan struct{})
+		defer close(releaseSearch)
+		seenReqCtrls := make(chan []ldap.Control, 2)
+		var cancelNum atomic.Int32
+
+		var mux ldap.ServeMux
+		mux.HandleSearch(func(ctx context.Context, _ ldap.SearchWriter, _ *ldap.SearchRequest) error {
+			searchStarted <- struct{}{}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-releaseSearch:
+				return nil
+			}
+		})
+		mux.HandleExtended(ext.OIDCancel, func(ctx context.Context, req *ext.CancelRequest) (*ext.CancelResponse, error) {
+			seenReqCtrls <- ldap.RequestControls(ctx)
+			ldap.AddResponseControl(ctx, respCtrl)
+			if cancelNum.Add(1) == 1 {
+				return ext.Cancel(ctx, req)
+			}
+			return nil, ldap.Errorf(ldap.ResultTooLate, "")
+		}, ldap.SupportedControls(reqCtrl.Type))
+
+		ln := startServer(t, &ldap.Server{Handler: &mux})
+		sess := dialClientSession(t, ln)
+		client := &ldap.Client{Transport: sess}
+
+		// Operation.Cancel forwards request controls and returns response controls.
+		op, err := sess.RoundTrip(t.Context(), &ldap.SearchRequest{
+			Filter: &filter.Present{Attribute: "objectClass"},
+		})
+		if err != nil {
+			t.Fatalf("RoundTrip(Search) error = %v", err)
+		}
+		defer op.Close()
+		<-searchStarted
+
+		cancelOp, err := op.Cancel(t.Context(), reqCtrl)
+		if err != nil {
+			t.Fatalf("Operation.Cancel() error = %v", err)
+		}
+		defer cancelOp.Close()
+
+		cmsg, err := cancelOp.Recv()
+		if err != nil {
+			t.Fatalf("cancelOp.Recv() error = %v", err)
+		}
+		if !reflect.DeepEqual(<-seenReqCtrls, []ldap.Control{reqCtrl}) {
+			t.Errorf("server did not receive expected request controls on Operation.Cancel")
+		}
+		if !reflect.DeepEqual(cmsg.Controls, []ldap.Control{respCtrl}) {
+			t.Errorf("cancelOp.Recv().Controls = %+v, want %+v", cmsg.Controls, []ldap.Control{respCtrl})
+		}
+		_, _ = op.Recv()
+
+		// Search.Cancel supports WithControls and ResponseControls (including on error).
+		s, err := client.Search(t.Context(), &ldap.SearchRequest{
+			Filter: &filter.Present{Attribute: "objectClass"},
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		defer s.Close()
+		<-searchStarted
+
+		var gotRespCtrls []ldap.Control
+		err = s.Cancel(t.Context(), ldap.WithControls(reqCtrl), ldap.ResponseControls(&gotRespCtrls))
+		if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultTooLate {
+			t.Fatalf("Search.Cancel() error = %#v, want ResultTooLate", err)
+		}
+		if !reflect.DeepEqual(<-seenReqCtrls, []ldap.Control{reqCtrl}) {
+			t.Errorf("server did not receive expected request controls on Search.Cancel")
+		}
+		if !reflect.DeepEqual(gotRespCtrls, []ldap.Control{respCtrl}) {
+			t.Errorf("ResponseControls = %+v, want %+v", gotRespCtrls, []ldap.Control{respCtrl})
+		}
+	})
+}
+
+func TestOperation_Lifecycle(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ForgottenCloseReleasesOnFinalResponse", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ln := startServer(t, &ldap.Server{Handler: ldap.HandlerFunc(succeed)})
+
+			// ClientSession: Bind succeeds even if caller forgot op.Close().
+			sess := dialClientSession(t, ln)
+			if _, err := sess.RoundTrip(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+				t.Fatalf("RoundTrip(Del) error = %v", err)
+			}
+			synctest.Wait()
+			if err := sess.SimpleBind(t.Context(), "", nil); err != nil {
+				t.Fatalf("SimpleBind() after forgotten Close error = %v", err)
+			}
+
+			// Transport: idle timeout fires even if caller forgot op.Close().
+			var dials int
+			tr := &ldap.Transport{
+				URL: "ldap://example.com",
+				Dialer: &ldap.Dialer{
+					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						dials++
+						return ln.DialContext(ctx, network, addr)
+					},
+				},
+				IdleTimeout: 5 * time.Second,
+			}
+			defer tr.Close()
+			if _, err := tr.RoundTrip(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+				t.Fatalf("Transport.RoundTrip(Del) error = %v", err)
+			}
+			synctest.Wait()
+			time.Sleep(6 * time.Second)
+			synctest.Wait()
+			if err := (&ldap.Client{Transport: tr}).Del(t.Context(), &ldap.DelRequest{Entry: "cn=b"}); err != nil {
+				t.Fatalf("Del() error = %v", err)
+			}
+			if dials != 2 {
+				t.Errorf("dials = %d, want 2 (idle session closed despite forgotten Close)", dials)
+			}
+		})
+	})
+
+	t.Run("ForgottenCloseAbandonsOnCtxCancel", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			abandoned := make(chan error, 1)
+			var mux ldap.ServeMux
+			mux.HandleDel(func(ctx context.Context, _ *ldap.DelRequest) error {
+				close(started)
+				<-ctx.Done()
+				abandoned <- context.Cause(ctx)
+				return ctx.Err()
+			})
+			mux.HandleBind(func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+				return &ldap.BindResponse{}, nil
+			})
+
+			ln := startServer(t, &ldap.Server{Handler: &mux})
+			sess := dialClientSession(t, ln)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			if _, err := sess.RoundTrip(ctx, &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+				t.Fatalf("RoundTrip(Del) error = %v", err)
+			}
+			<-started
+			cancel()
+
+			if cause := <-abandoned; !errors.Is(cause, ldap.ErrRequestAbandoned) {
+				t.Fatalf("context cause = %v, want ErrRequestAbandoned", cause)
+			}
+			// Lock was released by context watcher, so Bind proceeds without Close().
+			if err := sess.SimpleBind(t.Context(), "", nil); err != nil {
+				t.Fatalf("SimpleBind() error = %v", err)
+			}
+		})
+	})
+
+	t.Run("ConcurrentRecv", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("UnblockedByClose", func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				started := make(chan struct{})
+				abandoned := make(chan error, 1)
+				var mux ldap.ServeMux
+				mux.HandleDel(func(ctx context.Context, _ *ldap.DelRequest) error {
+					close(started)
+					<-ctx.Done()
+					abandoned <- context.Cause(ctx)
+					return ctx.Err()
+				})
+
+				ln := startServer(t, &ldap.Server{Handler: &mux})
+				sess := dialClientSession(t, ln)
+
+				op, err := sess.RoundTrip(t.Context(), &ldap.DelRequest{Entry: "cn=a"})
+				if err != nil {
+					t.Fatalf("RoundTrip() error = %v", err)
+				}
+				<-started
+
+				errs := make(chan error, 2)
+				for range 2 {
+					go func() {
+						_, err := op.Recv()
+						errs <- err
+					}()
+				}
+				synctest.Wait()
+
+				if err := op.Close(); err != nil {
+					t.Fatalf("Close() error = %v", err)
+				}
+				if err := op.Close(); err != nil {
+					t.Fatalf("second Close() error = %v", err)
+				}
+				synctest.Wait()
+
+				for range 2 {
+					select {
+					case err := <-errs:
+						if !errors.Is(err, ldap.ErrOperationClosed) {
+							t.Errorf("Recv() error = %v, want ErrOperationClosed", err)
+						}
+					default:
+						t.Fatal("concurrent Recv() did not unblock after Close")
+					}
+				}
+				if cause := <-abandoned; !errors.Is(cause, ldap.ErrRequestAbandoned) {
+					t.Fatalf("context cause = %v, want ErrRequestAbandoned", cause)
+				}
+			})
+		})
+
+		t.Run("UnblockedByFinalResponse", func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				clientConn, serverConn := net.Pipe()
+				defer serverConn.Close()
+				srv := ldap.NewConn(serverConn)
+
+				sess, err := ldap.NewClientSession(t.Context(), clientConn, nil)
+				if err != nil {
+					t.Fatalf("NewClientSession() error = %v", err)
+				}
+				defer sess.Close()
+
+				reqCh := make(chan ldap.Message, 1)
+				go func() {
+					msg, err := srv.ReadMessage()
+					if err == nil {
+						reqCh <- msg
+					}
+				}()
+
+				op, err := sess.RoundTrip(t.Context(), &ldap.DelRequest{Entry: "cn=a"})
+				if err != nil {
+					t.Fatalf("RoundTrip() error = %v", err)
+				}
+				defer op.Close()
+				req := <-reqCh
+
+				errs := make(chan error, 2)
+				for range 2 {
+					go func() {
+						_, err := op.Recv()
+						errs <- err
+					}()
+				}
+				synctest.Wait()
+
+				if err := srv.WriteMessage(ldap.Message{ID: req.ID, Op: &ldap.DelResponse{}}); err != nil {
+					t.Fatalf("WriteMessage() error = %v", err)
+				}
+				synctest.Wait()
+
+				var gotNil, gotEOF int
+				for range 2 {
+					select {
+					case err := <-errs:
+						switch {
+						case err == nil:
+							gotNil++
+						case errors.Is(err, io.EOF):
+							gotEOF++
+						default:
+							t.Errorf("Recv() unexpected error = %v", err)
+						}
+					default:
+						t.Fatal("concurrent Recv() did not unblock after final response")
+					}
+				}
+				if gotNil != 1 || gotEOF != 1 {
+					t.Fatalf("got %d nil and %d io.EOF, want 1 and 1", gotNil, gotEOF)
+				}
+			})
+		})
+	})
+
+	t.Run("PrematureResponseDuringWriteCancel", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			defer serverConn.Close()
+			srv := ldap.NewConn(serverConn)
+
+			sess, err := ldap.NewClientSession(t.Context(), clientConn, nil)
+			if err != nil {
+				t.Fatalf("NewClientSession() error = %v", err)
+			}
+			defer sess.Close()
+
+			// Op 1 blocks in writeMessage because the peer has not read yet.
+			op1Ch := make(chan ldap.Operation, 1)
+			op1ErrCh := make(chan error, 1)
+			go func() {
+				op, err := sess.RoundTrip(t.Context(), &ldap.DelRequest{Entry: "cn=1"})
+				op1Ch <- op
+				op1ErrCh <- err
+			}()
+			synctest.Wait()
+
+			// Op 2 registers ID 2 in inflight, then blocks waiting for writeMu.
+			ctx2, cancel2 := context.WithCancel(t.Context())
+			op2ErrCh := make(chan error, 1)
+			go func() {
+				_, err := sess.RoundTrip(ctx2, &ldap.DelRequest{Entry: "cn=2"})
+				op2ErrCh <- err
+			}()
+			synctest.Wait()
+
+			// Server sends a premature final response for ID 2 before reading op 1.
+			if err := srv.WriteMessage(ldap.Message{ID: 2, Op: &ldap.DelResponse{}}); err != nil {
+				t.Fatalf("WriteMessage(premature) error = %v", err)
+			}
+			synctest.Wait()
+
+			// Cancel op 2 while still waiting for writeMu; lock must not be double-released.
+			cancel2()
+			if err := <-op2ErrCh; !errors.Is(err, context.Canceled) {
+				t.Fatalf("op2 error = %v, want context.Canceled", err)
+			}
+
+			// Complete op 1.
+			msg1, err := srv.ReadMessage()
+			if err != nil {
+				t.Fatalf("ReadMessage(op1) error = %v", err)
+			}
+			if err := srv.WriteMessage(ldap.Message{ID: msg1.ID, Op: &ldap.DelResponse{}}); err != nil {
+				t.Fatalf("WriteMessage(op1) error = %v", err)
+			}
+			if err := <-op1ErrCh; err != nil {
+				t.Fatalf("op1 error = %v", err)
+			}
+			op1 := <-op1Ch
+			if _, err := op1.Recv(); err != nil {
+				t.Fatalf("op1.Recv() error = %v", err)
+			}
+			_ = op1.Close()
+
+			// A subsequent Bind must succeed promptly.
+			go func() {
+				msg, err := srv.ReadMessage()
+				if err != nil {
+					return
+				}
+				_ = srv.WriteMessage(ldap.Message{ID: msg.ID, Op: &ldap.BindResponse{}})
+			}()
+			bindCtx, bindCancel := context.WithTimeout(t.Context(), time.Second)
+			defer bindCancel()
+			if err := sess.SimpleBind(bindCtx, "", nil); err != nil {
+				t.Fatalf("SimpleBind() after premature response error = %v", err)
+			}
+		})
+	})
+}
+
+func TestClientSession_IsIdleAndOnIdle(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	started := make(chan struct{}, 2)
+	var mux ldap.ServeMux
+	mux.HandleDel(func(context.Context, *ldap.DelRequest) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	})
+	ln := startServer(t, &ldap.Server{Handler: &mux})
+
+	idleCh := make(chan *ldap.ClientSession, 2)
+	conn, err := ln.DialContext(t.Context(), "tcp", "example.com:389")
+	if err != nil {
+		t.Fatalf("DialContext() error = %v", err)
+	}
+	sess, err := ldap.NewClientSession(t.Context(), conn, &ldap.ClientSessionConfig{
+		OnIdle: func(s *ldap.ClientSession) { idleCh <- s },
+	})
+	if err != nil {
+		t.Fatalf("NewClientSession() error = %v", err)
+	}
+	defer sess.Close()
+
+	if !sess.IsIdle() {
+		t.Fatal("IsIdle() = false on fresh session, want true")
+	}
+
+	op1, err := sess.RoundTrip(t.Context(), &ldap.DelRequest{Entry: "cn=1"})
+	if err != nil {
+		t.Fatalf("RoundTrip(1) error = %v", err)
+	}
+	defer op1.Close()
+	op2, err := sess.RoundTrip(t.Context(), &ldap.DelRequest{Entry: "cn=2"})
+	if err != nil {
+		t.Fatalf("RoundTrip(2) error = %v", err)
+	}
+	defer op2.Close()
+
+	<-started
+	<-started
+	if sess.IsIdle() {
+		t.Fatal("IsIdle() = true with active ops, want false")
+	}
+
+	close(release)
+	if _, err := op1.Recv(); err != nil {
+		t.Fatalf("op1.Recv() error = %v", err)
+	}
+	if _, err := op2.Recv(); err != nil {
+		t.Fatalf("op2.Recv() error = %v", err)
+	}
+
+	if got := <-idleCh; got != sess {
+		t.Fatalf("OnIdle got %p, want %p", got, sess)
+	}
+	if !sess.IsIdle() {
+		t.Fatal("IsIdle() = false after all ops finished, want true")
+	}
 }

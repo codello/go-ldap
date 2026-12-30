@@ -17,6 +17,14 @@ type Result struct {
 	Referral          []URI
 }
 
+// err returns nil if r.Code is [ResultSuccess], or an [*Error] carrying r.
+func (r Result) err() error {
+	if r.Code != ResultSuccess {
+		return &Error{Result: r}
+	}
+	return nil
+}
+
 // Errorf returns an [*Error] with code and a formatted diagnostic message.
 func Errorf(code ResultCode, format string, args ...any) error {
 	return &Error{
@@ -41,7 +49,8 @@ func (e *Error) Error() string {
 
 // Commonly used result codes from the LDAP RFCs.
 const (
-	// RFC 4511, Appendix B
+	// RFC 4511, Appendix B.
+
 	ResultSuccess                      ResultCode = 0
 	ResultOperationsError              ResultCode = 1
 	ResultProtocolError                ResultCode = 2
@@ -82,7 +91,8 @@ const (
 	ResultAffectsMultipleDSAs          ResultCode = 71
 	ResultOther                        ResultCode = 80
 
-	// RFC 3909, section 2.3
+	// RFC 3909, section 2.3.
+
 	ResultCanceled        ResultCode = 118
 	ResultNoSuchOperation ResultCode = 119
 	ResultTooLate         ResultCode = 120

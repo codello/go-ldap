@@ -38,7 +38,7 @@ type fakeResponseWriter struct {
 	err     error
 }
 
-func (f *fakeResponseWriter) WriteResponse(resp ldap.Response, controls ...ldap.Control) error {
+func (f *fakeResponseWriter) WriteResponse(resp ldap.ResponseOp, controls ...ldap.Control) error {
 	if f.err != nil {
 		return f.err
 	}

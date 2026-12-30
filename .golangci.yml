@@ -129,7 +129,8 @@ linters:
         - stdlib
         - generic
         - codello.dev/ldap.Handler
-        - codello.dev/ldap.Response
+        - codello.dev/ldap.Operation
+        - codello.dev/ldap.ResponseOp
         - codello.dev/ldap/filter.Filter
 
     # Each nolint directive must name the linter and give a reason. nolintlint
@@ -166,7 +167,7 @@ linters:
           - staticcheck
 
       # Deferred Close calls are best-effort cleanup.
-      - source: '^\s*defer\s+.*\.Close\(\)$'
+      - source: '^\s*defer\s+.*\.Close\(\)(\s*//.*)?$'
         linters:
           - errcheck
 

@@ -10,7 +10,7 @@ import (
 // ProtocolDefaults returns a [Handler] that enforces RFC 4511 session-level
 // protocol behavior before delegating to next:
 //
-//   - Unknown or non-[Request] operations disconnect the session with
+//   - Unknown or non-[RequestOp] operations disconnect the session with
 //     [ResultProtocolError] without calling next.
 //   - [AbandonRequest] abandons the target request on the session, then calls
 //     next.
@@ -39,7 +39,7 @@ type protocolHandler struct {
 
 func (p protocolHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Message) {
 	sess := SessionFromContext(ctx)
-	if _, ok := msg.Op.(Request); !ok {
+	if _, ok := msg.Op.(RequestOp); !ok {
 		_ = sess.Disconnect(ResultProtocolError, "unexpected protocol operation")
 		return
 	}
@@ -87,7 +87,7 @@ func (p protocolHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Me
 }
 
 // handleStartTLS processes an RFC 4511 section 4.14 StartTLS extended request.
-func handleStartTLS(ctx context.Context, w ResponseWriter, sess *Session, req *ExtendedRequest, controls []Control) {
+func handleStartTLS(ctx context.Context, w ResponseWriter, sess *ServerSession, req *ExtendedRequest, controls []Control) {
 	_, active := sess.TLSConnectionState()
 	srv := ServerFromContext(ctx)
 	if !active && (srv == nil || !tlsConfigHasCert(srv.TLSConfig)) {

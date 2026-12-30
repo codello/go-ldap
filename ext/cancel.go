@@ -88,7 +88,7 @@ func (*CancelResponse) UnmarshalExtended(resp *ldap.ExtendedResponse) error {
 	return nil
 }
 
-// Cancel handles Cancel extended requests by calling [ldap.Session.Cancel].
+// Cancel handles Cancel extended requests by calling [ldap.ServerSession.Cancel].
 func Cancel(ctx context.Context, req *CancelRequest) (*CancelResponse, error) {
 	sess := ldap.SessionFromContext(ctx)
 	if sess == nil {

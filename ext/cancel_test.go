@@ -146,27 +146,62 @@ func TestCancel(t *testing.T) {
 		defer sess.Close()
 		client := &ldap.Client{Transport: sess}
 
-		// Unknown operation returns ResultNoSuchOperation.
-		_, err = client.Extended[ext.CancelResponse](t.Context(), &ext.CancelRequest{ID: 999})
-		if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultNoSuchOperation {
-			t.Fatalf("Cancel(999) error = %#v, want ResultNoSuchOperation", err)
+		search, err := client.Search(t.Context(), &ldap.SearchRequest{
+			Filter: &filter.Present{Attribute: "objectClass"},
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
 		}
+		defer search.Close()
 
-		// Start a blocking search (allocated MessageID 2 after the request above).
 		searchErrCh := make(chan error, 1)
 		go func() {
-			_, err := client.Search(t.Context(), &ldap.SearchRequest{
-				Filter: &filter.Present{Attribute: "objectClass"},
-			}).Collect()
+			_, err := search.Collect()
 			searchErrCh <- err
 		}()
 		<-searchStarted
 
-		if _, err := client.Extended[ext.CancelResponse](t.Context(), &ext.CancelRequest{ID: 2}); err != nil {
-			t.Fatalf("Cancel(2) error = %v, want nil", err)
+		if err := search.Cancel(t.Context()); err != nil {
+			t.Fatalf("Cancel() error = %v, want nil", err)
 		}
 		if ldapErr, ok := errors.AsType[*ldap.Error](<-searchErrCh); !ok || ldapErr.Code != ldap.ResultCanceled {
 			t.Fatalf("Search error = %#v, want ResultCanceled", ldapErr)
+		}
+	})
+
+	t.Run("NoSuchOperation", func(t *testing.T) {
+		t.Parallel()
+
+		var mux ldap.ServeMux
+		mux.HandleExtended(ext.OIDCancel, ext.Cancel)
+
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+		srv := &ldap.Server{Handler: &mux}
+		defer srv.Close()
+		if err := srv.Serve(&oneConnListener{conn: serverConn}); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Serve() error = %v, want net.ErrClosed", err)
+		}
+
+		c := ldap.NewConn(clientConn)
+		req, err := (&ext.CancelRequest{ID: 999}).MarshalExtended()
+		if err != nil {
+			t.Fatalf("MarshalExtended() error = %v", err)
+		}
+		if err := c.WriteMessage(ldap.Message{ID: 1, Op: req}); err != nil {
+			t.Fatalf("WriteMessage() error = %v", err)
+		}
+		msg, err := c.ReadMessage()
+		if err != nil {
+			t.Fatalf("ReadMessage() error = %v", err)
+		}
+		extResp, ok := msg.Op.(*ldap.ExtendedResponse)
+		if !ok {
+			t.Fatalf("response op = %T, want *ExtendedResponse", msg.Op)
+		}
+		_, err = extResp.Unmarshal[ext.CancelResponse]()
+		if ldapErr, ok := errors.AsType[*ldap.Error](err); !ok || ldapErr.Code != ldap.ResultNoSuchOperation {
+			t.Fatalf("Cancel(999) error = %#v, want ResultNoSuchOperation", err)
 		}
 	})
 }

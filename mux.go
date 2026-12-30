@@ -62,7 +62,7 @@ func (c *muxContext) handleWriteError(msg Message, err error) {
 
 // writeResponse writes resp with any queued response controls and handles
 // encoding errors.
-func (c *muxContext) writeResponse(msg Message, resp Response) {
+func (c *muxContext) writeResponse(msg Message, resp ResponseOp) {
 	c.handleWriteError(msg, c.w.WriteResponse(resp, c.responseControls()...))
 }
 
@@ -260,8 +260,8 @@ type ServeMux struct {
 
 // HandleBind registers fn to handle [BindRequest] messages. Returning (nil,
 // nil) responds with [ResultSuccess]. On successful authentication, fn must
-// call [Session.SetAuthzID] to update the session identity. HandleBind panics
-// if fn is nil.
+// call [ServerSession.SetAuthzID] to update the session identity. HandleBind
+// panics if fn is nil.
 func (m *ServeMux) HandleBind(fn func(ctx context.Context, req *BindRequest) (*BindResponse, error), opts ...HandleOption) {
 	if fn == nil {
 		panic("ldap: nil bind handler")

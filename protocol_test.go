@@ -118,7 +118,7 @@ func TestProtocolDefaults_Abandon(t *testing.T) {
 		// A subsequent synchronous-ordered request proves the Abandon was already processed.
 		mustWrite(t, c, ldap.Message{ID: 3, Op: &ldap.DelRequest{Entry: "cn=x"}})
 
-		seen := make(map[ldap.MessageID]ldap.Operation, 2)
+		seen := make(map[ldap.MessageID]ldap.ProtocolOp, 2)
 		for range 2 {
 			msg := mustRead(t, c)
 			seen[msg.ID] = msg.Op
