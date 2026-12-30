@@ -10,12 +10,37 @@ The client and server APIs follow the patterns of `net/http`.
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
 [`codello.dev/asn1`]: https://github.com/codello/go-asn1
 
-## Packages
+## Features
 
-- `codello.dev/ldap` — wire types and `Conn`, `Client`/`Transport`, `Server`/`ServeMux`, StartTLS, Root DSE ([RFC 4512]), Distinguished Names ([RFC 4514]), and authorization identities ([RFC 4513]).
-- `codello.dev/ldap/filter` — search filter types and string parsing/formatting ([RFC 4515]).
-- `codello.dev/ldap/control` — Paged Results ([RFC 2696]), ManageDsaIT ([RFC 3296]), Subentries ([RFC 3672]), and Proxied Authorization v2 ([RFC 4370]).
-- `codello.dev/ldap/ext` — Password Modify ([RFC 3062]), Cancel ([RFC 3909]), and Who Am I ([RFC 4532]).
+### Core Protocol and Syntax
+
+- **[RFC 4511]** — LDAPv3 Protocol (including StartTLS): Types [`ldap.Client`], [`ldap.Server`], [`ldap.Conn`]
+- **[RFC 4513]** (partial) — [`ldap.AuthzID`] exists, but SASL authentication is not implemented yet.
+- **[RFC 4514]** — Distinguished Names: Type [`ldap.DN`]
+- **[RFC 4515]** — Search Filters: Package [`codello.dev/ldap/filter`]
+
+### Controls
+
+The [`codello.dev/ldap/control`] package provides common LDAP controls:
+
+- **[RFC 2696]** — Simple Paged Results: [`control.PagedResults`]
+- **[RFC 3296]** — ManageDsaIT: [`control.ManageDsaIT`]
+- **[RFC 3672]** — Subentries: [`control.Subentries`]
+- **[RFC 4370]** — Proxied Authorization v2: [`control.ProxiedAuthz`]
+- Custom controls can be implemented by implementing the [`ControlMarshaler`] and [`ControlUnmarshaler`] interfaces
+  or by using the generic [`Control`] type.
+
+### Extended Operations
+
+The [`codello.dev/ldap/ext`] package provides common LDAP extended operations:
+
+- **[RFC 3062]** — Password Modify: [`ext.PasswordModifyRequest`]
+- **[RFC 3909]** — Cancel: [`ext.CancelRequest`]
+- **[RFC 4532]** — Who Am I: [`ext.WhoAmIRequest`]
+- Custom extensions can be implemented by implementing the [`ExtendedRequestMarshaler`] and [`ExtendedRequestUnmarshaler`] interface
+  or by using the generic [`ExtendedRequest`] type.
+
+See the [package documentation](https://pkg.go.dev/codello.dev/ldap) for full details.
 
 [RFC 2696]: https://www.rfc-editor.org/rfc/rfc2696
 [RFC 3062]: https://www.rfc-editor.org/rfc/rfc3062
@@ -23,11 +48,25 @@ The client and server APIs follow the patterns of `net/http`.
 [RFC 3672]: https://www.rfc-editor.org/rfc/rfc3672
 [RFC 3909]: https://www.rfc-editor.org/rfc/rfc3909
 [RFC 4370]: https://www.rfc-editor.org/rfc/rfc4370
-[RFC 4512]: https://www.rfc-editor.org/rfc/rfc4512
 [RFC 4513]: https://www.rfc-editor.org/rfc/rfc4513
 [RFC 4514]: https://www.rfc-editor.org/rfc/rfc4514
 [RFC 4515]: https://www.rfc-editor.org/rfc/rfc4515
 [RFC 4532]: https://www.rfc-editor.org/rfc/rfc4532
+[`codello.dev/ldap/filter`]: https://pkg.go.dev/codello.dev/ldap/filter
+[`codello.dev/ldap/control`]: https://pkg.go.dev/codello.dev/ldap/control
+[`codello.dev/ldap/ext`]: https://pkg.go.dev/codello.dev/ldap/ext
+[`ldap.Client`]: https://pkg.go.dev/codello.dev/ldap#Client
+[`ldap.Server`]: https://pkg.go.dev/codello.dev/ldap#Server
+[`ldap.Conn`]: https://pkg.go.dev/codello.dev/ldap#Conn
+[`ldap.AuthzID`]: https://pkg.go.dev/codello.dev/ldap#AuthzID
+[`ldap.DN`]: https://pkg.go.dev/codello.dev/ldap#DN
+[`control.PagedResults`]: https://pkg.go.dev/codello.dev/ldap/control#PagedResults
+[`control.ManageDsaIT`]: https://pkg.go.dev/codello.dev/ldap/control#ManageDsaIT
+[`control.Subentries`]: https://pkg.go.dev/codello.dev/ldap/control#Subentries
+[`control.ProxiedAuthz`]: https://pkg.go.dev/codello.dev/ldap/control#ProxiedAuthz
+[`ext.PasswordModifyRequest`]: https://pkg.go.dev/codello.dev/ldap/ext#PasswordModifyRequest
+[`ext.CancelRequest`]: https://pkg.go.dev/codello.dev/ldap/ext#CancelRequest
+[`ext.WhoAmIRequest`]: https://pkg.go.dev/codello.dev/ldap/ext#WhoAmIRequest
 
 ## Quick Start
 
@@ -112,20 +151,6 @@ func main() {
 	log.Fatal(srv.ListenAndServe())
 }
 ```
-
-## Controls, Extensions, and Helpers
-
-The root package provides building blocks and convenience functions for both clients and servers:
-
-- Attach typed controls on client requests with `ldap.WithControls`,
-  and read response controls with `ldap.ResponseControls` and `ldap.LookupControl`.
-- Declare supported request controls on `ServeMux` handlers with `ldap.SupportedControls`
-  so unsupported critical controls are rejected automatically.
-- Serve Root DSE queries with `ldap.RootDSE` and `ldap.RootDSEHandler`.
-- Parse, compare, and format Distinguished Names and authorization identities with `ldap.ParseDN` and `ldap.ParseAuthzID`.
-- Send and handle extended operations with `Client.Extended` and `ServeMux.HandleExtended`.
-
-See the [package documentation](https://pkg.go.dev/codello.dev/ldap) for full details.
 
 ## Contributing
 
