@@ -27,8 +27,8 @@ The [`codello.dev/ldap/control`] package provides common LDAP controls:
 - **[RFC 3296]** — ManageDsaIT: [`control.ManageDsaIT`]
 - **[RFC 3672]** — Subentries: [`control.Subentries`]
 - **[RFC 4370]** — Proxied Authorization v2: [`control.ProxiedAuthz`]
-- Custom controls can be implemented by implementing the [`ControlMarshaler`] and [`ControlUnmarshaler`] interfaces
-  or by using the generic [`Control`] type.
+- Custom controls can be implemented by implementing the [`ldap.ControlMarshaler`] and [`ldap.ControlUnmarshaler`] interfaces
+  or by using the generic [`ldap.Control`] type.
 
 ### Extended Operations
 
@@ -37,8 +37,8 @@ The [`codello.dev/ldap/ext`] package provides common LDAP extended operations:
 - **[RFC 3062]** — Password Modify: [`ext.PasswordModifyRequest`]
 - **[RFC 3909]** — Cancel: [`ext.CancelRequest`]
 - **[RFC 4532]** — Who Am I: [`ext.WhoAmIRequest`]
-- Custom extensions can be implemented by implementing the [`ExtendedRequestMarshaler`] and [`ExtendedRequestUnmarshaler`] interface
-  or by using the generic [`ExtendedRequest`] type.
+- Custom extensions can be implemented by implementing the [`ldap.ExtendedMarshaler`] and [`ldap.ExtendedUnmarshaler`] interfaces
+  or by using the generic [`ldap.ExtendedRequest`] type.
 
 See the [package documentation](https://pkg.go.dev/codello.dev/ldap) for full details.
 
@@ -60,6 +60,12 @@ See the [package documentation](https://pkg.go.dev/codello.dev/ldap) for full de
 [`ldap.Conn`]: https://pkg.go.dev/codello.dev/ldap#Conn
 [`ldap.AuthzID`]: https://pkg.go.dev/codello.dev/ldap#AuthzID
 [`ldap.DN`]: https://pkg.go.dev/codello.dev/ldap#DN
+[`ldap.Control`]: https://pkg.go.dev/codello.dev/ldap#Control
+[`ldap.ControlMarshaler`]: https://pkg.go.dev/codello.dev/ldap#ControlMarshaler
+[`ldap.ControlUnmarshaler`]: https://pkg.go.dev/codello.dev/ldap#ControlUnmarshaler
+[`ldap.ExtendedMarshaler`]: https://pkg.go.dev/codello.dev/ldap#ExtendedMarshaler
+[`ldap.ExtendedUnmarshaler`]: https://pkg.go.dev/codello.dev/ldap#ExtendedUnmarshaler
+[`ldap.ExtendedRequest`]: https://pkg.go.dev/codello.dev/ldap#ExtendedRequest
 [`control.PagedResults`]: https://pkg.go.dev/codello.dev/ldap/control#PagedResults
 [`control.ManageDsaIT`]: https://pkg.go.dev/codello.dev/ldap/control#ManageDsaIT
 [`control.Subentries`]: https://pkg.go.dev/codello.dev/ldap/control#Subentries
