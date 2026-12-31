@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// Errors used by the LDAP server.
+// Errors returned by [Server] and [ServerSession].
 var (
 	// ErrServerClosed is returned by [Server] methods after a call to
 	// [Server.Shutdown] or [Server.Close].
