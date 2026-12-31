@@ -183,3 +183,5 @@ func main() {
 If you encounter a bug or are missing a feature, please open an issue.
 
 Pull requests are also welcome, for example to add support for additional controls or extended operations.
+
+By submitting a pull request, you agree that your contributions are licensed under the [MIT License](LICENSE).
