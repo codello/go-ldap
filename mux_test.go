@@ -3,10 +3,13 @@ package ldap_test
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"codello.dev/ldap"
@@ -832,4 +835,357 @@ func TestServeMux_TypedExtended(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServeMux_UpgradeAfterResponse(t *testing.T) {
+	t.Parallel()
+
+	t.Run("HandleBindSuccessModes", func(t *testing.T) {
+		t.Parallel()
+
+		tests := map[string]func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error){
+			"ExplicitSuccess": func(ctx context.Context, _ *ldap.BindRequest) (*ldap.BindResponse, error) {
+				ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+					return &xorConn{Conn: nc, mask: 0x5a}, nil
+				})
+				return &ldap.BindResponse{
+					Code:            ldap.ResultSuccess,
+					ServerSASLCreds: []byte("sig"),
+				}, nil
+			},
+			"NilNilSuccess": func(ctx context.Context, _ *ldap.BindRequest) (*ldap.BindResponse, error) {
+				ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+					return &xorConn{Conn: nc, mask: 0x5a}, nil
+				})
+				return nil, nil //nolint:nilnil // HandleBind (nil, nil) returns ResultSuccess.
+			},
+			"ErrorWithResultSuccess": func(ctx context.Context, _ *ldap.BindRequest) (*ldap.BindResponse, error) {
+				ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+					return &xorConn{Conn: nc, mask: 0x5a}, nil
+				})
+				return nil, &ldap.Error{Code: ldap.ResultSuccess}
+			},
+		}
+
+		for name, bindFn := range tests {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				var mux ldap.ServeMux
+				mux.HandleBind(bindFn)
+				mux.HandleDel(func(context.Context, *ldap.DelRequest) error { return nil })
+
+				c := dialServer(t, startServer(t, &ldap.Server{Handler: &mux}))
+
+				// BindResponse must arrive unwrapped.
+				resp := roundTrip(t, c, ldap.Message{
+					ID: 1,
+					Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST"}},
+				})
+				if br, ok := resp.Op.(*ldap.BindResponse); !ok || br.Code != ldap.ResultSuccess {
+					t.Fatalf("Bind response = %#v, want ResultSuccess", resp.Op)
+				}
+
+				// Upgrade client to matching xorConn; subsequent DelRequest must succeed.
+				if err := c.Upgrade(func(nc net.Conn) (net.Conn, error) {
+					return &xorConn{Conn: nc, mask: 0x5a}, nil
+				}); err != nil {
+					t.Fatalf("client Upgrade() error = %v", err)
+				}
+				delResp := roundTrip(t, c, ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=a"}})
+				if dr, ok := delResp.Op.(*ldap.DelResponse); !ok || dr.Code != ldap.ResultSuccess {
+					t.Fatalf("Del response after upgrade = %#v, want ResultSuccess", delResp.Op)
+				}
+			})
+		}
+	})
+
+	t.Run("SkippedOnNonSuccess", func(t *testing.T) {
+		t.Parallel()
+
+		tests := map[string]struct {
+			bindFn   func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error)
+			wantCode ldap.ResultCode
+		}{
+			"SASLBindInProgress": {
+				bindFn: func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+					return &ldap.BindResponse{Code: ldap.ResultSASLBindInProgress}, nil
+				},
+				wantCode: ldap.ResultSASLBindInProgress,
+			},
+			"LDAPError": {
+				bindFn: func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+					return nil, &ldap.Error{Code: ldap.ResultInvalidCredentials}
+				},
+				wantCode: ldap.ResultInvalidCredentials,
+			},
+			"UnexpectedError": {
+				bindFn: func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+					return nil, errors.New("boom")
+				},
+				wantCode: ldap.ResultOther,
+			},
+			"WriteEncodeError": {
+				bindFn: func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+					// Non-nil empty Referral violates RFC 4511 SIZE (1..MAX), causing *EncodeError.
+					return &ldap.BindResponse{Code: ldap.ResultSuccess, Referral: []ldap.URI{}}, nil
+				},
+				wantCode: ldap.ResultOther,
+			},
+		}
+
+		for name, tc := range tests {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				var called atomic.Bool
+				var mux ldap.ServeMux
+				mux.HandleBind(func(ctx context.Context, req *ldap.BindRequest) (*ldap.BindResponse, error) {
+					ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+						called.Store(true)
+						return &xorConn{Conn: nc, mask: 0x5a}, nil
+					})
+					return tc.bindFn(ctx, req)
+				})
+				mux.HandleDel(func(context.Context, *ldap.DelRequest) error { return nil })
+
+				c := dialServer(t, startServer(t, &ldap.Server{Handler: &mux, ErrorLog: slog.New(slog.DiscardHandler)}))
+				resp := roundTrip(t, c, ldap.Message{
+					ID: 1,
+					Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST"}},
+				})
+				if br, ok := resp.Op.(*ldap.BindResponse); !ok || br.Code != tc.wantCode {
+					t.Fatalf("Bind response = %#v, want %v", resp.Op, tc.wantCode)
+				}
+				if called.Load() {
+					t.Fatal("upgrade callback called on non-success response")
+				}
+				// Session must still speak cleartext.
+				delResp := roundTrip(t, c, ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=a"}})
+				if dr, ok := delResp.Op.(*ldap.DelResponse); !ok || dr.Code != ldap.ResultSuccess {
+					t.Fatalf("Del response = %#v, want ResultSuccess", delResp.Op)
+				}
+			})
+		}
+	})
+
+	t.Run("UpgradeFailureClosesSession", func(t *testing.T) {
+		t.Parallel()
+
+		tests := map[string]func(net.Conn) (net.Conn, error){
+			"CallbackError": func(net.Conn) (net.Conn, error) {
+				return nil, errors.New("wrap failed")
+			},
+			"NilConn": func(net.Conn) (net.Conn, error) {
+				return nil, nil //nolint:nilnil // Intentional nil connection failure case.
+			},
+		}
+
+		for name, fn := range tests {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				var mux ldap.ServeMux
+				mux.HandleBind(func(ctx context.Context, _ *ldap.BindRequest) (*ldap.BindResponse, error) {
+					ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, fn)
+					return &ldap.BindResponse{Code: ldap.ResultSuccess}, nil
+				})
+				c := dialServer(t, startServer(t, &ldap.Server{Handler: &mux, ErrorLog: slog.New(slog.DiscardHandler)}))
+				resp := roundTrip(t, c, ldap.Message{
+					ID: 1,
+					Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST"}},
+				})
+				if br, ok := resp.Op.(*ldap.BindResponse); !ok || br.Code != ldap.ResultSuccess {
+					t.Fatalf("Bind response = %#v, want ResultSuccess", resp.Op)
+				}
+				if _, err := c.ReadMessage(); !errors.Is(err, io.EOF) {
+					t.Fatalf("ReadMessage() after failed upgrade error = %v, want io.EOF", err)
+				}
+			})
+		}
+	})
+
+	t.Run("WrappedResponseWriterOutsideProtocolDefaults", func(t *testing.T) {
+		t.Parallel()
+
+		var mux ldap.ServeMux
+		mux.HandleBind(func(ctx context.Context, _ *ldap.BindRequest) (*ldap.BindResponse, error) {
+			ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+				return &xorConn{Conn: nc, mask: 0x33}, nil
+			})
+			return &ldap.BindResponse{Code: ldap.ResultSuccess}, nil
+		})
+		mux.HandleDel(func(context.Context, *ldap.DelRequest) error { return nil })
+
+		type wrapWriter struct{ ldap.ResponseWriter }
+		outer := ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+			ldap.ProtocolDefaults(&mux).ServeLDAP(ctx, wrapWriter{w}, msg)
+		})
+
+		c := dialServer(t, startServer(t, &ldap.Server{
+			DisableProtocolDefaults: true,
+			Handler:                 outer,
+		}))
+		resp := roundTrip(t, c, ldap.Message{
+			ID: 1,
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST"}},
+		})
+		if br, ok := resp.Op.(*ldap.BindResponse); !ok || br.Code != ldap.ResultSuccess {
+			t.Fatalf("Bind response = %#v, want ResultSuccess", resp.Op)
+		}
+		if err := c.Upgrade(func(nc net.Conn) (net.Conn, error) {
+			return &xorConn{Conn: nc, mask: 0x33}, nil
+		}); err != nil {
+			t.Fatalf("client Upgrade() error = %v", err)
+		}
+		delResp := roundTrip(t, c, ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=a"}})
+		if dr, ok := delResp.Op.(*ldap.DelResponse); !ok || dr.Code != ldap.ResultSuccess {
+			t.Fatalf("Del response = %#v, want ResultSuccess", delResp.Op)
+		}
+	})
+
+	t.Run("MiddlewareInsideProtocolDefaults", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("UpgradeCompletesBeforeWriteResponseReturns", func(t *testing.T) {
+			t.Parallel()
+
+			const mask byte = 0x5a
+			var mux ldap.ServeMux
+			mux.HandleBind(func(ctx context.Context, _ *ldap.BindRequest) (*ldap.BindResponse, error) {
+				ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+					return &xorConn{Conn: nc, mask: mask}, nil
+				})
+				return &ldap.BindResponse{Code: ldap.ResultSuccess}, nil
+			})
+			mux.HandleDel(func(context.Context, *ldap.DelRequest) error { return nil })
+
+			wrapped := ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				mux.ServeLDAP(ctx, &notifyAfterBindWriter{ResponseWriter: w, sess: ldap.SessionFromContext(ctx)}, msg)
+			})
+
+			noticeCh := make(chan string, 1)
+			ln := startServer(t, &ldap.Server{Handler: wrapped})
+			sess, err := ldap.NewClientSession(t.Context(), ln.dial(t), &ldap.ClientSessionConfig{
+				OnNotification: func(resp *ldap.ExtendedResponse, _ []ldap.Control) {
+					noticeCh <- string(resp.Value)
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewClientSession() error = %v", err)
+			}
+			defer sess.Close()
+
+			if _, err := sess.BindAndUpgrade(t.Context(), &ldap.BindRequest{
+				Authentication: &ldap.SASLCredentials{Mechanism: "TEST"},
+			}, func(nc net.Conn, _ *ldap.BindResponse) (net.Conn, error) {
+				return &xorConn{Conn: nc, mask: mask}, nil
+			}); err != nil {
+				t.Fatalf("BindAndUpgrade() error = %v", err)
+			}
+
+			// The notification written immediately after WriteResponse returned must arrive over the upgraded layer.
+			if got := <-noticeCh; got != "post-upgrade" {
+				t.Fatalf("notification value = %q, want %q", got, "post-upgrade")
+			}
+			client := &ldap.Client{Transport: sess}
+			if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=after"}); err != nil {
+				t.Fatalf("Del() after BindAndUpgrade error = %v", err)
+			}
+		})
+
+		t.Run("RewrittenResultSkipsUpgrade", func(t *testing.T) {
+			t.Parallel()
+
+			var called atomic.Bool
+			var mux ldap.ServeMux
+			mux.HandleBind(func(ctx context.Context, _ *ldap.BindRequest) (*ldap.BindResponse, error) {
+				ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+					called.Store(true)
+					return &xorConn{Conn: nc, mask: 0x5a}, nil
+				})
+				return &ldap.BindResponse{Code: ldap.ResultSuccess}, nil
+			})
+			mux.HandleDel(func(context.Context, *ldap.DelRequest) error { return nil })
+
+			rewriter := ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				mux.ServeLDAP(ctx, &rewriteBindWriter{ResponseWriter: w}, msg)
+			})
+
+			c := dialServer(t, startServer(t, &ldap.Server{Handler: rewriter}))
+			resp := roundTrip(t, c, ldap.Message{
+				ID: 1,
+				Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST"}},
+			})
+			if br, ok := resp.Op.(*ldap.BindResponse); !ok || br.Code != ldap.ResultInvalidCredentials {
+				t.Fatalf("Bind response = %#v, want ResultInvalidCredentials", resp.Op)
+			}
+			if called.Load() {
+				t.Fatal("upgrade callback called after middleware rewrote ResultSuccess to ResultInvalidCredentials")
+			}
+			delResp := roundTrip(t, c, ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=a"}})
+			if dr, ok := delResp.Op.(*ldap.DelResponse); !ok || dr.Code != ldap.ResultSuccess {
+				t.Fatalf("Del response = %#v, want ResultSuccess", delResp.Op)
+			}
+		})
+	})
+
+	t.Run("SynchronousExtended", func(t *testing.T) {
+		t.Parallel()
+
+		const upgradeOID ldap.OID = "1.2.3.4.99"
+		var mux ldap.ServeMux
+		mux.HandleExtended(upgradeOID, func(ctx context.Context, _ *ldap.ExtendedRequest) (*ldap.ExtendedResponse, error) {
+			ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+				return &xorConn{Conn: nc, mask: 0x77}, nil
+			})
+			return &ldap.ExtendedResponse{Code: ldap.ResultSuccess}, nil
+		})
+		mux.HandleDel(func(context.Context, *ldap.DelRequest) error { return nil })
+
+		c := dialServer(t, startServer(t, &ldap.Server{
+			Handler: &mux,
+			Synchronous: func(msg ldap.Message) bool {
+				ext, ok := msg.Op.(*ldap.ExtendedRequest)
+				return ok && ext.Name == upgradeOID
+			},
+		}))
+		resp := roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.ExtendedRequest{Name: upgradeOID}})
+		if er, ok := resp.Op.(*ldap.ExtendedResponse); !ok || er.Code != ldap.ResultSuccess {
+			t.Fatalf("Extended response = %#v, want ResultSuccess", resp.Op)
+		}
+		if err := c.Upgrade(func(nc net.Conn) (net.Conn, error) {
+			return &xorConn{Conn: nc, mask: 0x77}, nil
+		}); err != nil {
+			t.Fatalf("client Upgrade() error = %v", err)
+		}
+		delResp := roundTrip(t, c, ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=a"}})
+		if dr, ok := delResp.Op.(*ldap.DelResponse); !ok || dr.Code != ldap.ResultSuccess {
+			t.Fatalf("Del response = %#v, want ResultSuccess", delResp.Op)
+		}
+	})
+}
+
+type notifyAfterBindWriter struct {
+	ldap.ResponseWriter
+	sess *ldap.ServerSession
+}
+
+func (w *notifyAfterBindWriter) WriteResponse(resp ldap.ResponseOp, controls ...ldap.Control) error {
+	err := w.ResponseWriter.WriteResponse(resp, controls...)
+	if err == nil {
+		if _, ok := resp.(*ldap.BindResponse); ok {
+			_ = w.sess.Notify(&ldap.ExtendedResponse{Name: "1.2.3.4", Value: []byte("post-upgrade")})
+		}
+	}
+	return err
+}
+
+type rewriteBindWriter struct{ ldap.ResponseWriter }
+
+func (w *rewriteBindWriter) WriteResponse(resp ldap.ResponseOp, controls ...ldap.Control) error {
+	if _, ok := resp.(*ldap.BindResponse); ok {
+		return w.ResponseWriter.WriteResponse(&ldap.BindResponse{Code: ldap.ResultInvalidCredentials}, controls...)
+	}
+	return w.ResponseWriter.WriteResponse(resp, controls...)
 }

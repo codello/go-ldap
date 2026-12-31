@@ -1,6 +1,7 @@
 package ldap
 
 import (
+	"cmp"
 	"context"
 	"sync"
 )
@@ -59,10 +60,7 @@ func newContextLock() contextLock {
 // lock acquires l, or returns ctx.Err() or context.Cause(done) if either
 // context finishes first.
 func (l contextLock) lock(ctx, done context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := context.Cause(done); err != nil {
+	if err := cmp.Or(ctx.Err(), context.Cause(done)); err != nil {
 		return err
 	}
 	select {

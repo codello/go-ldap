@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -1853,7 +1854,7 @@ func TestServerSession_WaitHandlers(t *testing.T) {
 	})
 }
 
-func TestServerSession_Upgrade(t *testing.T) {
+func TestServerSession_UpgradeAfterResponse(t *testing.T) {
 	t.Parallel()
 
 	cert := mustSelfSignedCert(t)
@@ -1881,16 +1882,13 @@ func TestServerSession_Upgrade(t *testing.T) {
 					switch msg.Op.(type) {
 					case *ldap.ExtendedRequest:
 						if _, active := sess.TLSConnectionState(); active {
-							t.Error("TLS should not be active before Upgrade")
+							t.Error("TLS should not be active before UpgradeAfterResponse")
 						}
+						sess.UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+							return fn(ctx, nc)
+						})
 						if err := w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultSuccess}); err != nil {
 							t.Errorf("WriteResponse(StartTLS) error = %v", err)
-							return
-						}
-						if err := sess.Upgrade(func(nc net.Conn) (net.Conn, error) {
-							return fn(ctx, nc)
-						}); err != nil {
-							t.Errorf("Session.Upgrade() error = %v", err)
 						}
 					case *ldap.DelRequest:
 						_, active := sess.TLSConnectionState()
@@ -1906,7 +1904,7 @@ func TestServerSession_Upgrade(t *testing.T) {
 
 			roundTrip(t, c, ldap.Message{ID: 2, Op: &ldap.DelRequest{Entry: "cn=after"}})
 			if !<-tlsActiveCh {
-				t.Fatal("TLSConnectionState was false after Upgrade")
+				t.Fatal("TLSConnectionState was false after UpgradeAfterResponse")
 			}
 		})
 	}
@@ -1921,7 +1919,7 @@ func TestServerSession_Upgrade(t *testing.T) {
 			wantErr: sentinel,
 		},
 		"NilConnReturned": {
-			fn: func(net.Conn) (net.Conn, error) { return nil, nil }, //nolint:nilnil // Tests Upgrade rejecting (nil, nil).
+			fn: func(net.Conn) (net.Conn, error) { return nil, nil }, //nolint:nilnil // Tests UpgradeAfterResponse rejecting (nil, nil).
 		},
 	}
 	for name, tc := range failCases {
@@ -1931,24 +1929,25 @@ func TestServerSession_Upgrade(t *testing.T) {
 			errCh := make(chan error, 1)
 			srv := &ldap.Server{
 				DisableProtocolDefaults: true,
+				ErrorLog:                slog.New(slog.DiscardHandler),
 				Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
-					_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultSuccess})
-					errCh <- ldap.SessionFromContext(ctx).Upgrade(tc.fn)
+					ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, tc.fn)
+					errCh <- w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultSuccess})
 				}),
 			}
 			c := dialServer(t, startServer(t, srv))
 
 			roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS}})
 			if _, err := c.ReadMessage(); !errors.Is(err, io.EOF) {
-				t.Fatalf("ReadMessage after failed Upgrade error = %v, want io.EOF", err)
+				t.Fatalf("ReadMessage after failed upgrade error = %v, want io.EOF", err)
 			}
 
 			err := <-errCh
 			if err == nil {
-				t.Fatal("Upgrade() = nil, want error")
+				t.Fatal("WriteResponse() = nil, want upgrade error")
 			}
 			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
-				t.Fatalf("Upgrade() error = %v, want %v", err, tc.wantErr)
+				t.Fatalf("WriteResponse() error = %v, want %v", err, tc.wantErr)
 			}
 		})
 	}
@@ -1959,62 +1958,139 @@ func TestServerSession_Upgrade(t *testing.T) {
 			errCh := make(chan error, 1)
 			srv := &ldap.Server{
 				DisableProtocolDefaults: true,
+				ErrorLog:                slog.New(slog.DiscardHandler),
 				SessionLimits: func(*ldap.ServerSession) ldap.Limits {
 					return ldap.Limits{ReadTimeout: 5 * time.Second}
 				},
 				Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
-					_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultSuccess})
-					errCh <- ldap.SessionFromContext(ctx).Upgrade(func(nc net.Conn) (net.Conn, error) {
+					ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
 						return tls.Server(nc, serverTLS.Clone()), nil
 					})
+					errCh <- w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultSuccess})
 				}),
 			}
 			c := dialServer(t, startServer(t, srv))
 
 			roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.ExtendedRequest{Name: ldap.OIDStartTLS}})
 
-			// Stall without initiating TLS handshake; Upgrade must time out and close session.
+			// Stall without initiating TLS handshake; upgrade must time out and close session.
 			if _, err := c.ReadMessage(); !errors.Is(err, io.EOF) {
 				t.Fatalf("ReadMessage after handshake timeout = %v, want io.EOF", err)
 			}
 			if err := <-errCh; !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("Upgrade() error = %v, want DeadlineExceeded", err)
+				t.Fatalf("WriteResponse() error = %v, want DeadlineExceeded", err)
 			}
 		})
 	})
 
-	t.Run("ClosedSessionReturnsErrSessionClosed", func(t *testing.T) {
+	t.Run("ClosedSessionIsNoOp", func(t *testing.T) {
 		t.Parallel()
 
-		errCh := make(chan error, 1)
+		done := make(chan struct{})
+		var called atomic.Bool
 		srv := &ldap.Server{
 			DisableProtocolDefaults: true,
 			Handler: ldap.HandlerFunc(func(ctx context.Context, _ ldap.ResponseWriter, _ ldap.Message) {
 				sess := ldap.SessionFromContext(ctx)
 				_ = sess.Close()
-				errCh <- sess.Upgrade(func(nc net.Conn) (net.Conn, error) { return nc, nil })
+				sess.UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+					called.Store(true)
+					return nc, nil
+				})
+				close(done)
 			}),
 		}
 		c := dialServer(t, startServer(t, srv))
 		mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}}})
 
-		if err := <-errCh; !errors.Is(err, ldap.ErrSessionClosed) {
-			t.Fatalf("Upgrade() on closed session = %v, want ErrSessionClosed", err)
+		<-done
+		if called.Load() {
+			t.Fatal("upgrade callback called on closed session")
 		}
 	})
 
-	t.Run("NilFuncPanics", func(t *testing.T) {
+	t.Run("MisusePanics", func(t *testing.T) {
 		t.Parallel()
+
+		noop := func(nc net.Conn) (net.Conn, error) { return nc, nil }
+		otherSessCh := make(chan *ldap.ServerSession, 1)
+		unbindDone := make(chan struct{})
 
 		srv := &ldap.Server{
 			DisableProtocolDefaults: true,
-			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, _ ldap.Message) {
-				assertPanics(t, func() { _ = ldap.SessionFromContext(ctx).Upgrade(nil) })
-				_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				sess := ldap.SessionFromContext(ctx)
+				switch msg.Op.(type) {
+				case *ldap.BindRequest:
+					if msg.ID == 1 {
+						otherSessCh <- sess
+						_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+						return
+					}
+					assertPanics(t, func() { sess.UpgradeAfterResponse(ctx, nil) })
+					assertPanics(t, func() { sess.UpgradeAfterResponse(t.Context(), noop) }) //nolint:contextcheck // Tests non-request context rejection.
+					other := <-otherSessCh
+					assertPanics(t, func() { other.UpgradeAfterResponse(ctx, noop) })
+					sess.UpgradeAfterResponse(ctx, noop)
+					assertPanics(t, func() { sess.UpgradeAfterResponse(ctx, noop) }) // duplicate
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultInvalidCredentials})
+					assertPanics(t, func() { sess.UpgradeAfterResponse(ctx, noop) }) // after response written
+				case *ldap.SearchRequest:
+					assertPanics(t, func() { sess.UpgradeAfterResponse(ctx, noop) }) // async request
+					_ = w.WriteResponse(&ldap.SearchResultDone{Code: ldap.ResultSuccess})
+				case *ldap.UnbindRequest:
+					assertPanics(t, func() { sess.UpgradeAfterResponse(ctx, noop) }) // no-response op
+					close(unbindDone)
+				}
+			}),
+		}
+		ln := startServer(t, srv)
+		cOther := dialServer(t, ln)
+		roundTrip(t, cOther, ldap.Message{ID: 1, Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}}})
+
+		c := dialServer(t, ln)
+		roundTrip(t, c, ldap.Message{ID: 2, Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}}})
+		roundTrip(t, c, ldap.Message{ID: 3, Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "objectClass"}}})
+		mustWrite(t, c, ldap.Message{ID: 4, Op: &ldap.UnbindRequest{}})
+		<-unbindDone
+	})
+
+	t.Run("AsyncHandlerPanicsDuringSyncHandler", func(t *testing.T) {
+		t.Parallel()
+
+		searchStarted := make(chan struct{})
+		syncEntered := make(chan struct{})
+		releaseSync := make(chan struct{})
+
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				switch msg.Op.(type) {
+				case *ldap.SearchRequest:
+					close(searchStarted)
+					<-syncEntered
+					assertPanics(t, func() {
+						ldap.SessionFromContext(ctx).UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+							return nc, nil
+						})
+					})
+					close(releaseSync)
+					_ = w.WriteResponse(&ldap.SearchResultDone{Code: ldap.ResultSuccess})
+				case *ldap.AbandonRequest:
+					close(syncEntered)
+					<-releaseSync
+				}
 			}),
 		}
 		c := dialServer(t, startServer(t, srv))
-		roundTrip(t, c, ldap.Message{ID: 1, Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}}})
+		mustWrite(t, c, ldap.Message{ID: 1, Op: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "objectClass"}}})
+		<-searchStarted
+		// Abandon targets a non-existent ID so the Search stays alive while Abandon runs in phaseSync.
+		mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.AbandonRequest{MessageID: 999}})
+
+		resp := mustRead(t, c)
+		if done, ok := resp.Op.(*ldap.SearchResultDone); !ok || done.Code != ldap.ResultSuccess {
+			t.Fatalf("SearchResultDone = %#v, want ResultSuccess", resp.Op)
+		}
 	})
 }
 
@@ -2185,4 +2261,68 @@ func TestServerSession_ProtocolErrors(t *testing.T) {
 			t.Fatalf("second request cause = %v, want ErrRequestAbandoned", cause)
 		}
 	})
+}
+
+func TestServerSession_SASLState(t *testing.T) {
+	t.Parallel()
+
+	sessCh := make(chan *ldap.ServerSession, 1)
+	srv := &ldap.Server{
+		DisableProtocolDefaults: true,
+		Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+			sess := ldap.SessionFromContext(ctx)
+			select {
+			case sessCh <- sess:
+			default:
+			}
+			if _, ok := msg.Op.(*ldap.BindRequest); !ok {
+				return
+			}
+
+			if mech, st := sess.SASLState(); mech != "" || st != nil {
+				t.Errorf("initial SASLState() = (%q, %v), want (\"\", nil)", mech, st)
+			}
+
+			sess.SetSASLState("TEST", "step1")
+			if mech, st := sess.SASLState(); mech != "TEST" || st != "step1" {
+				t.Errorf("SASLState() after set = (%q, %v), want (\"TEST\", \"step1\")", mech, st)
+			}
+
+			// Clearing with empty mechanism or nil state clears both fields.
+			sess.SetSASLState("", "ignored")
+			if mech, st := sess.SASLState(); mech != "" || st != nil {
+				t.Errorf("SASLState() after empty mechanism = (%q, %v), want (\"\", nil)", mech, st)
+			}
+
+			sess.SetSASLState("TEST", "step2")
+			sess.SetSASLState("TEST", nil)
+			if mech, st := sess.SASLState(); mech != "" || st != nil {
+				t.Errorf("SASLState() after nil state = (%q, %v), want (\"\", nil)", mech, st)
+			}
+
+			// Leave state set so Close can clear it.
+			sess.SetSASLState("TEST", "active")
+			_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+		}),
+	}
+	c := dialServer(t, startServer(t, srv))
+	roundTrip(t, c, ldap.Message{
+		ID: 1,
+		Op: &ldap.BindRequest{
+			Version:        3,
+			Authentication: &ldap.SASLCredentials{Mechanism: "TEST"},
+		},
+	})
+
+	sess := <-sessCh
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if mech, st := sess.SASLState(); mech != "" || st != nil {
+		t.Fatalf("SASLState() after Close = (%q, %v), want (\"\", nil)", mech, st)
+	}
+	sess.SetSASLState("TEST", "after-close")
+	if mech, st := sess.SASLState(); mech != "" || st != nil {
+		t.Fatalf("SASLState() after SetSASLState on closed session = (%q, %v), want (\"\", nil)", mech, st)
+	}
 }

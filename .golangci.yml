@@ -139,11 +139,12 @@ linters:
       require-explanation: true
       require-specific: true
 
-    # UnmarshalControl mutates the receiver on value-type controls, matching
-    # encoding.TextUnmarshaler's UnmarshalText.
+    # UnmarshalControl and UnmarshalSASL mutate the receiver on value types,
+    # matching encoding.TextUnmarshaler's UnmarshalText.
     recvcheck:
       exclusions:
         - "*.UnmarshalControl"
+        - "*.UnmarshalSASL"
 
   exclusions:
     rules:
@@ -170,12 +171,6 @@ linters:
       - source: '^\s*defer\s+.*\.Close\(\)(\s*//.*)?$'
         linters:
           - errcheck
-
-      # Session.Upgrade runs the TLS handshake under the session context, not
-      # the request context.
-      - text: 'Function `Upgrade->tlsHandshake` should pass the context parameter'
-        linters:
-          - contextcheck
 
 formatters:
   # [CRC] "Imports": goimports sorts and groups the imports.

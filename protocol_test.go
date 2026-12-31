@@ -575,3 +575,358 @@ func TestProtocolDefaults_NilNext(t *testing.T) {
 		ldap.ProtocolDefaults(nil)
 	})
 }
+
+func TestProtocolDefaults_SASLState(t *testing.T) {
+	t.Parallel()
+
+	t.Run("PreservedOnInProgressAndClearedOnSuccess", func(t *testing.T) {
+		t.Parallel()
+
+		var seenStates []any
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				req, ok := msg.Op.(*ldap.BindRequest)
+				if !ok {
+					return
+				}
+				sess := ldap.SessionFromContext(ctx)
+				_, st := sess.SASLState()
+				seenStates = append(seenStates, st)
+
+				creds := req.Authentication.(*ldap.SASLCredentials)
+				switch string(creds.Credentials) {
+				case "step1":
+					sess.SetSASLState(creds.Mechanism, "nonce-1")
+					_ = w.WriteResponse(&ldap.BindResponse{
+						Code:            ldap.ResultSASLBindInProgress,
+						ServerSASLCreds: []byte("challenge-1"),
+					})
+				case "step2":
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+				case "step3":
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		resp1 := roundTrip(t, c, ldap.Message{
+			ID: 1,
+			Op: &ldap.BindRequest{
+				Version:        3,
+				Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("step1")},
+			},
+		})
+		if br, ok := resp1.Op.(*ldap.BindResponse); !ok || br.Code != ldap.ResultSASLBindInProgress {
+			t.Fatalf("step1 response = %#v, want ResultSASLBindInProgress", resp1.Op)
+		}
+
+		resp2 := roundTrip(t, c, ldap.Message{
+			ID: 2,
+			Op: &ldap.BindRequest{
+				Version:        3,
+				Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("step2")},
+			},
+		})
+		if br, ok := resp2.Op.(*ldap.BindResponse); !ok || br.Code != ldap.ResultSuccess {
+			t.Fatalf("step2 response = %#v, want ResultSuccess", resp2.Op)
+		}
+
+		// A new bind with the same mechanism after completion must see cleared state.
+		resp3 := roundTrip(t, c, ldap.Message{
+			ID: 3,
+			Op: &ldap.BindRequest{
+				Version:        3,
+				Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("step3")},
+			},
+		})
+		if br, ok := resp3.Op.(*ldap.BindResponse); !ok || br.Code != ldap.ResultSuccess {
+			t.Fatalf("step3 response = %#v, want ResultSuccess", resp3.Op)
+		}
+
+		if len(seenStates) != 3 || seenStates[0] != nil || seenStates[1] != "nonce-1" || seenStates[2] != nil {
+			t.Fatalf("seenStates = %#v, want [nil, \"nonce-1\", nil]", seenStates)
+		}
+	})
+
+	t.Run("ClearedOnStep2Failure", func(t *testing.T) {
+		t.Parallel()
+
+		var seenStates []any
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				req, ok := msg.Op.(*ldap.BindRequest)
+				if !ok {
+					return
+				}
+				sess := ldap.SessionFromContext(ctx)
+				_, st := sess.SASLState()
+				seenStates = append(seenStates, st)
+
+				creds := req.Authentication.(*ldap.SASLCredentials)
+				switch string(creds.Credentials) {
+				case "step1":
+					sess.SetSASLState(creds.Mechanism, "nonce-1")
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSASLBindInProgress})
+				case "bad-step2":
+					// Do not manually clear SASLState; ProtocolDefaults must clear it.
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultInvalidCredentials})
+				case "retry":
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		roundTrip(t, c, ldap.Message{
+			ID: 1,
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("step1")}},
+		})
+		resp2 := roundTrip(t, c, ldap.Message{
+			ID: 2,
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("bad-step2")}},
+		})
+		if br, ok := resp2.Op.(*ldap.BindResponse); !ok || br.Code != ldap.ResultInvalidCredentials {
+			t.Fatalf("step2 response = %#v, want ResultInvalidCredentials", resp2.Op)
+		}
+		roundTrip(t, c, ldap.Message{
+			ID: 3,
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("retry")}},
+		})
+
+		if len(seenStates) != 3 || seenStates[0] != nil || seenStates[1] != "nonce-1" || seenStates[2] != nil {
+			t.Fatalf("seenStates = %#v, want [nil, \"nonce-1\", nil]", seenStates)
+		}
+	})
+
+	t.Run("ClearedWhenHandlerWritesNoResponse", func(t *testing.T) {
+		t.Parallel()
+
+		seenAfterNoResp := make(chan any, 1)
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				req, ok := msg.Op.(*ldap.BindRequest)
+				if !ok {
+					return
+				}
+				sess := ldap.SessionFromContext(ctx)
+				creds := req.Authentication.(*ldap.SASLCredentials)
+				switch string(creds.Credentials) {
+				case "silent":
+					sess.SetSASLState(creds.Mechanism, "stale")
+					// Intentionally write no response.
+				case "check":
+					_, st := sess.SASLState()
+					seenAfterNoResp <- st
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		mustWrite(t, c, ldap.Message{
+			ID: 1,
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("silent")}},
+		})
+		roundTrip(t, c, ldap.Message{
+			ID: 2,
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("check")}},
+		})
+		if st := <-seenAfterNoResp; st != nil {
+			t.Fatalf("SASLState after silent bind = %v, want nil", st)
+		}
+	})
+
+	t.Run("EmptyMechanismAbortsAndReturnsAuthMethodNotSupported", func(t *testing.T) {
+		t.Parallel()
+
+		var emptyReached atomic.Bool
+		seenAfterAbort := make(chan any, 1)
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				req, ok := msg.Op.(*ldap.BindRequest)
+				if !ok {
+					return
+				}
+				sess := ldap.SessionFromContext(ctx)
+				creds := req.Authentication.(*ldap.SASLCredentials)
+				if creds.Mechanism == "" {
+					emptyReached.Store(true)
+					return
+				}
+				switch string(creds.Credentials) {
+				case "step1":
+					sess.SetSASLState(creds.Mechanism, "nonce-1")
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSASLBindInProgress})
+				case "check":
+					_, st := sess.SASLState()
+					seenAfterAbort <- st
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+
+		roundTrip(t, c, ldap.Message{
+			ID: 1,
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("step1")}},
+		})
+		abortResp := roundTrip(t, c, ldap.Message{
+			ID: 2,
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: ""}},
+		})
+		if br, ok := abortResp.Op.(*ldap.BindResponse); !ok || br.Code != ldap.ResultAuthMethodNotSupported {
+			t.Fatalf("empty mechanism response = %#v, want ResultAuthMethodNotSupported", abortResp.Op)
+		}
+		if emptyReached.Load() {
+			t.Fatal("empty mechanism BindRequest reached inner handler")
+		}
+
+		roundTrip(t, c, ldap.Message{
+			ID: 3,
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("check")}},
+		})
+		if st := <-seenAfterAbort; st != nil {
+			t.Fatalf("SASLState after empty mechanism abort = %v, want nil", st)
+		}
+	})
+
+	t.Run("ClearedOnInterruptingOperation", func(t *testing.T) {
+		t.Parallel()
+
+		tests := map[string]struct {
+			interrupt  ldap.ProtocolOp
+			rawWire    []byte // raw wire bytes for ID 2 when not encodable via WriteMessage
+			noResponse bool
+		}{
+			"DifferentMechanism": {
+				interrupt: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "OTHER"}},
+			},
+			"MechanismCaseMismatch": {
+				interrupt: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "test"}},
+			},
+			"SimpleBind": {
+				interrupt: &ldap.BindRequest{Version: 3, Authentication: &ldap.SimpleAuth{}},
+			},
+			"WrongVersion": {
+				interrupt: &ldap.BindRequest{Version: 2, Authentication: &ldap.SASLCredentials{Mechanism: "TEST"}},
+			},
+			"UnknownAuthMethod": { // BindRequest v3, ID 2, unknown authentication [7]
+				rawWire: []byte{0x30, 0x0c, 0x02, 0x01, 0x02, 0x60, 0x07, 0x02, 0x01, 0x03, 0x04, 0x00, 0x87, 0x00},
+			},
+			"SearchRequest": {
+				interrupt: &ldap.SearchRequest{Filter: &filter.Present{Attribute: "objectClass"}},
+			},
+			"ExtendedRequest": {
+				interrupt: &ldap.ExtendedRequest{Name: "1.2.3.4"},
+			},
+			"AbandonRequest": {
+				interrupt:  &ldap.AbandonRequest{MessageID: 99},
+				noResponse: true,
+			},
+		}
+
+		for name, tc := range tests {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				stateAfterInterrupt := make(chan any, 1)
+				srv := &ldap.Server{
+					Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+						sess := ldap.SessionFromContext(ctx)
+						switch op := msg.Op.(type) {
+						case *ldap.BindRequest:
+							if creds, ok := op.Authentication.(*ldap.SASLCredentials); ok && string(creds.Credentials) == "step1" {
+								sess.SetSASLState("TEST", "nonce-1")
+								_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSASLBindInProgress})
+								return
+							}
+							if creds, ok := op.Authentication.(*ldap.SASLCredentials); ok && string(creds.Credentials) == "check" {
+								_, st := sess.SASLState()
+								stateAfterInterrupt <- st
+								_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+								return
+							}
+							_, st := sess.SASLState()
+							if st != nil {
+								t.Errorf("interrupting BindRequest saw non-nil SASLState %v", st)
+							}
+							_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSuccess})
+						case *ldap.SearchRequest:
+							_, st := sess.SASLState()
+							if st != nil {
+								t.Errorf("SearchRequest saw non-nil SASLState %v", st)
+							}
+							_ = w.WriteResponse(&ldap.SearchResultDone{Code: ldap.ResultSuccess})
+						case *ldap.ExtendedRequest:
+							_, st := sess.SASLState()
+							if st != nil {
+								t.Errorf("ExtendedRequest saw non-nil SASLState %v", st)
+							}
+							_ = w.WriteResponse(&ldap.ExtendedResponse{Code: ldap.ResultSuccess})
+						case *ldap.AbandonRequest:
+							_, st := sess.SASLState()
+							if st != nil {
+								t.Errorf("AbandonRequest saw non-nil SASLState %v", st)
+							}
+						}
+					}),
+				}
+				c := dialServer(t, startServer(t, srv))
+
+				roundTrip(t, c, ldap.Message{
+					ID: 1,
+					Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("step1")}},
+				})
+
+				switch {
+				case tc.rawWire != nil:
+					if _, err := c.NetConn().Write(tc.rawWire); err != nil {
+						t.Fatalf("Write() error = %v", err)
+					}
+					mustRead(t, c)
+				case tc.noResponse:
+					mustWrite(t, c, ldap.Message{ID: 2, Op: tc.interrupt})
+				default:
+					roundTrip(t, c, ldap.Message{ID: 2, Op: tc.interrupt})
+				}
+
+				roundTrip(t, c, ldap.Message{
+					ID: 3,
+					Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST", Credentials: []byte("check")}},
+				})
+				if st := <-stateAfterInterrupt; st != nil {
+					t.Fatalf("SASLState after %s = %v, want nil", name, st)
+				}
+			})
+		}
+	})
+
+	t.Run("ClearedOnUnbind", func(t *testing.T) {
+		t.Parallel()
+
+		unbindState := make(chan any, 1)
+		srv := &ldap.Server{
+			Handler: ldap.HandlerFunc(func(ctx context.Context, w ldap.ResponseWriter, msg ldap.Message) {
+				sess := ldap.SessionFromContext(ctx)
+				switch msg.Op.(type) {
+				case *ldap.BindRequest:
+					sess.SetSASLState("TEST", "nonce-1")
+					_ = w.WriteResponse(&ldap.BindResponse{Code: ldap.ResultSASLBindInProgress})
+				case *ldap.UnbindRequest:
+					_, st := sess.SASLState()
+					unbindState <- st
+				}
+			}),
+		}
+		c := dialServer(t, startServer(t, srv))
+		roundTrip(t, c, ldap.Message{
+			ID: 1,
+			Op: &ldap.BindRequest{Version: 3, Authentication: &ldap.SASLCredentials{Mechanism: "TEST"}},
+		})
+		mustWrite(t, c, ldap.Message{ID: 2, Op: &ldap.UnbindRequest{}})
+		if st := <-unbindState; st != nil {
+			t.Fatalf("SASLState during Unbind = %v, want nil", st)
+		}
+	})
+}

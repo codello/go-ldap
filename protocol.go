@@ -16,10 +16,14 @@ import (
 //     next.
 //   - [UnbindRequest] calls next, then closes the session.
 //   - [BindRequest] abandons and waits for all in-flight requests and resets
-//     the session authorization identity to anonymous. If the protocol version
-//     is not 3, it responds with [ResultProtocolError]; if the authentication
-//     choice is unknown, it responds with [ResultAuthMethodNotSupported].
-//     Otherwise it calls next.
+//     the session authorization identity to anonymous. It responds with
+//     [ResultProtocolError] if the protocol version is not 3, and with
+//     [ResultAuthMethodNotSupported] if the authentication choice is unknown
+//     or uses an empty SASL mechanism (RFC 4513, section 5.2.1.2). Otherwise
+//     it calls next.
+//   - In-progress SASL bind state ([ServerSession.SASLState]) is preserved
+//     only across consecutive [BindRequest] messages for the same mechanism
+//     that respond with [ResultSASLBindInProgress], and is cleared otherwise.
 //   - StartTLS ([ExtendedRequest] with [OIDStartTLS]) is handled without
 //     calling next, upgrading the session using [Server.TLSConfig] when
 //     configured with certificates and no TLS layer, critical controls, or
@@ -46,12 +50,14 @@ func (p protocolHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Me
 
 	switch op := msg.Op.(type) {
 	case *AbandonRequest:
+		sess.SetSASLState("", nil)
 		if CheckCriticalControls(msg.Controls) != nil {
 			return
 		}
 		sess.Abandon(op.MessageID)
 		p.next.ServeLDAP(ctx, w, msg)
 	case *UnbindRequest:
+		sess.SetSASLState("", nil)
 		defer sess.Close()
 		p.next.ServeLDAP(ctx, w, msg)
 	case *BindRequest:
@@ -61,6 +67,7 @@ func (p protocolHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Me
 		}
 		sess.SetAuthzID(AuthzID{})
 		if op.Version != 3 {
+			sess.SetSASLState("", nil)
 			_ = w.WriteResponse(&BindResponse{
 				Code:              ResultProtocolError,
 				DiagnosticMessage: "unsupported LDAP version",
@@ -68,22 +75,62 @@ func (p protocolHandler) ServeLDAP(ctx context.Context, w ResponseWriter, msg Me
 			return
 		}
 		if op.Authentication == nil {
+			sess.SetSASLState("", nil)
 			_ = w.WriteResponse(&BindResponse{
 				Code:              ResultAuthMethodNotSupported,
 				DiagnosticMessage: "unsupported authentication method",
 			})
 			return
 		}
-		p.next.ServeLDAP(ctx, w, msg)
+		if creds, ok := op.Authentication.(*SASLCredentials); ok {
+			if creds.Mechanism == "" {
+				sess.SetSASLState("", nil)
+				_ = w.WriteResponse(&BindResponse{
+					Code:              ResultAuthMethodNotSupported,
+					DiagnosticMessage: "empty SASL mechanism",
+				})
+				return
+			}
+			if mech, _ := sess.SASLState(); mech != "" && mech != creds.Mechanism {
+				sess.SetSASLState("", nil)
+			}
+		} else {
+			sess.SetSASLState("", nil)
+		}
+		bw := &bindResponseTracker{ResponseWriter: w}
+		p.next.ServeLDAP(ctx, bw, msg)
+		if !bw.inProgress {
+			sess.SetSASLState("", nil)
+		}
 	case *ExtendedRequest:
+		sess.SetSASLState("", nil)
 		if op.Name == OIDStartTLS {
 			handleStartTLS(ctx, w, sess, op, msg.Controls)
 			return
 		}
 		p.next.ServeLDAP(ctx, w, msg)
 	default:
+		sess.SetSASLState("", nil)
 		p.next.ServeLDAP(ctx, w, msg)
 	}
+}
+
+// bindResponseTracker wraps a [ResponseWriter] during a [BindRequest] to track
+// whether the handler wrote a [ResultSASLBindInProgress] response.
+type bindResponseTracker struct {
+	ResponseWriter
+	inProgress bool
+}
+
+// WriteResponse implements [ResponseWriter].
+func (t *bindResponseTracker) WriteResponse(resp ResponseOp, controls ...Control) error {
+	err := t.ResponseWriter.WriteResponse(resp, controls...)
+	if err == nil {
+		if br, ok := resp.(*BindResponse); ok && br.Code == ResultSASLBindInProgress {
+			t.inProgress = true
+		}
+	}
+	return err
 }
 
 // handleStartTLS processes an RFC 4511 section 4.14 StartTLS extended request.
@@ -134,19 +181,11 @@ func handleStartTLS(ctx context.Context, w ResponseWriter, sess *ServerSession, 
 		return
 	}
 
-	if err := w.WriteResponse(&ExtendedResponse{
+	sess.UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+		return tls.Server(nc, srv.TLSConfig), nil
+	})
+	_ = w.WriteResponse(&ExtendedResponse{
 		Code: ResultSuccess,
 		Name: OIDStartTLS,
-	}); err != nil {
-		return
-	}
-
-	if err := sess.Upgrade(func(nc net.Conn) (net.Conn, error) {
-		return tls.Server(nc, srv.TLSConfig), nil
-	}); err != nil {
-		srv.logger().ErrorContext(ctx, "ldap: StartTLS handshake failed",
-			"remote", sess.RemoteAddr(),
-			"err", err,
-		)
-	}
+	})
 }

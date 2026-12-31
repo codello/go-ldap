@@ -3215,3 +3215,299 @@ func TestClientSession_IsIdleAndOnIdle(t *testing.T) {
 		t.Fatal("IsIdle() = false after all ops finished, want true")
 	}
 }
+
+func TestClientSession_BindAndUpgrade(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Validation", func(t *testing.T) {
+		t.Parallel()
+
+		var mux ldap.ServeMux
+		sess := dialClientSession(t, startServer(t, &ldap.Server{Handler: &mux}))
+
+		assertPanics(t, func() {
+			_, _ = sess.BindAndUpgrade(t.Context(), &ldap.BindRequest{}, nil)
+		})
+		if _, err := sess.BindAndUpgrade(t.Context(), nil, func(nc net.Conn, _ *ldap.BindResponse) (net.Conn, error) {
+			return nc, nil
+		}); err == nil {
+			t.Error("BindAndUpgrade(nil req) error = nil, want error")
+		}
+	})
+
+	t.Run("MultiStepSASLWithSecurityLayer", func(t *testing.T) {
+		t.Parallel()
+
+		const respCtrlOID ldap.OID = "1.2.3.4.5"
+		var mux ldap.ServeMux
+		mux.HandleBind(func(ctx context.Context, req *ldap.BindRequest) (*ldap.BindResponse, error) {
+			creds, ok := req.Authentication.(*ldap.SASLCredentials)
+			if !ok || creds.Mechanism != "TEST-LAYER" {
+				return nil, &ldap.Error{Code: ldap.ResultAuthMethodNotSupported}
+			}
+			sess := ldap.SessionFromContext(ctx)
+			_, st := sess.SASLState()
+			if st == nil {
+				sess.SetSASLState(creds.Mechanism, "nonce-42")
+				return &ldap.BindResponse{
+					Code:            ldap.ResultSASLBindInProgress,
+					ServerSASLCreds: []byte("challenge:nonce-42"),
+				}, nil
+			}
+			if string(creds.Credentials) != "proof:nonce-42" {
+				return nil, &ldap.Error{Code: ldap.ResultInvalidCredentials}
+			}
+			sess.UpgradeAfterResponse(ctx, func(nc net.Conn) (net.Conn, error) {
+				return &xorConn{Conn: nc, mask: 0x5a}, nil
+			})
+			ldap.AddResponseControl(ctx, ldap.Control{Type: respCtrlOID, Value: []byte("ok")})
+			sess.SetAuthzID(ldap.UserAuthzID("alice"))
+			return &ldap.BindResponse{
+				Code:            ldap.ResultSuccess,
+				ServerSASLCreds: []byte("verify:nonce-42"),
+			}, nil
+		})
+		mux.HandleSearch(func(ctx context.Context, w ldap.SearchWriter, _ *ldap.SearchRequest) error {
+			return w.WriteEntry(&ldap.SearchResultEntry{
+				ObjectName: "cn=alice,dc=example,dc=com",
+				Attributes: []ldap.PartialAttribute{
+					{Type: "authz", Values: [][]byte{[]byte(ldap.SessionFromContext(ctx).AuthzID().String())}},
+				},
+			})
+		})
+
+		sess := dialClientSession(t, startServer(t, &ldap.Server{Handler: &mux}))
+
+		// Step 1: ResultSASLBindInProgress must not invoke upgrade.
+		var step1UpgradeCalled bool
+		resp1, err := sess.BindAndUpgrade(t.Context(), &ldap.BindRequest{
+			Authentication: &ldap.SASLCredentials{Mechanism: "TEST-LAYER", Credentials: []byte("init")},
+		}, func(nc net.Conn, _ *ldap.BindResponse) (net.Conn, error) {
+			step1UpgradeCalled = true
+			return nc, nil
+		})
+		if err != nil {
+			t.Fatalf("step 1 BindAndUpgrade() error = %v", err)
+		}
+		if resp1.Code != ldap.ResultSASLBindInProgress || string(resp1.ServerSASLCreds) != "challenge:nonce-42" {
+			t.Fatalf("step 1 resp = %+v, want ResultSASLBindInProgress with challenge", resp1)
+		}
+		if step1UpgradeCalled {
+			t.Fatal("step 1 upgrade callback called on ResultSASLBindInProgress")
+		}
+
+		// Step 2: ResultSuccess invokes upgrade with final ServerSASLCreds.
+		var gotServerCreds []byte
+		var respControls []ldap.Control
+		resp2, err := sess.BindAndUpgrade(t.Context(), &ldap.BindRequest{
+			Authentication: &ldap.SASLCredentials{Mechanism: "TEST-LAYER", Credentials: []byte("proof:nonce-42")},
+		}, func(nc net.Conn, br *ldap.BindResponse) (net.Conn, error) {
+			gotServerCreds = br.ServerSASLCreds
+			return &xorConn{Conn: nc, mask: 0x5a}, nil
+		}, ldap.ResponseControls(&respControls))
+		if err != nil {
+			t.Fatalf("step 2 BindAndUpgrade() error = %v", err)
+		}
+		if resp2.Code != ldap.ResultSuccess {
+			t.Fatalf("step 2 Code = %v, want ResultSuccess", resp2.Code)
+		}
+		if string(gotServerCreds) != "verify:nonce-42" {
+			t.Fatalf("upgrade got ServerSASLCreds = %q, want %q", gotServerCreds, "verify:nonce-42")
+		}
+		if len(respControls) != 1 || respControls[0].Type != respCtrlOID {
+			t.Fatalf("respControls = %+v, want [%s]", respControls, respCtrlOID)
+		}
+
+		// Subsequent Search must work transparently over the upgraded connection.
+		client := &ldap.Client{Transport: sess}
+		search, err := client.Search(t.Context(), &ldap.SearchRequest{
+			BaseObject: "dc=example,dc=com",
+			Scope:      ldap.ScopeWholeSubtree,
+			Filter:     &filter.Present{Attribute: "objectClass"},
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		defer search.Close()
+
+		var entries []*ldap.SearchResultEntry
+		for entry, err := range search.Entries() {
+			if err != nil {
+				t.Fatalf("Entries() error = %v", err)
+			}
+			entries = append(entries, entry)
+		}
+		if len(entries) != 1 || string(entries[0].Attributes[0].Values[0]) != "u:alice" {
+			t.Fatalf("entries = %+v, want 1 entry with authz u:alice", entries)
+		}
+	})
+
+	t.Run("NilConnFromUpgradeLeavesSessionUnchanged", func(t *testing.T) {
+		t.Parallel()
+
+		var mux ldap.ServeMux
+		mux.HandleBind(func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+			return &ldap.BindResponse{
+				Code:            ldap.ResultSuccess,
+				ServerSASLCreds: []byte("verified"),
+			}, nil
+		})
+		mux.HandleDel(func(context.Context, *ldap.DelRequest) error { return nil })
+
+		sess := dialClientSession(t, startServer(t, &ldap.Server{Handler: &mux}))
+		var called bool
+		resp, err := sess.BindAndUpgrade(t.Context(), &ldap.BindRequest{
+			Authentication: &ldap.SASLCredentials{Mechanism: "TEST"},
+		}, func(_ net.Conn, br *ldap.BindResponse) (net.Conn, error) {
+			called = true
+			if string(br.ServerSASLCreds) != "verified" {
+				return nil, errors.New("unexpected server creds")
+			}
+			return nil, nil //nolint:nilnil // Intentional no-op upgrade contract.
+		})
+		if err != nil {
+			t.Fatalf("BindAndUpgrade() error = %v", err)
+		}
+		if !called || resp.Code != ldap.ResultSuccess {
+			t.Fatalf("called=%v resp=%+v", called, resp)
+		}
+
+		client := &ldap.Client{Transport: sess}
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+			t.Fatalf("Del() after no-op upgrade error = %v", err)
+		}
+	})
+
+	t.Run("UpgradeErrorClosesSession", func(t *testing.T) {
+		t.Parallel()
+
+		var mux ldap.ServeMux
+		mux.HandleBind(func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+			return &ldap.BindResponse{Code: ldap.ResultSuccess}, nil
+		})
+
+		sess := dialClientSession(t, startServer(t, &ldap.Server{Handler: &mux}))
+		wantErr := errors.New("bad server signature")
+		if _, err := sess.BindAndUpgrade(t.Context(), &ldap.BindRequest{
+			Authentication: &ldap.SASLCredentials{Mechanism: "TEST"},
+		}, func(net.Conn, *ldap.BindResponse) (net.Conn, error) {
+			return nil, wantErr
+		}); !errors.Is(err, wantErr) {
+			t.Fatalf("BindAndUpgrade() error = %v, want %v", err, wantErr)
+		}
+		select {
+		case <-sess.Context().Done():
+		default:
+			t.Fatal("session was not closed after upgrade error")
+		}
+	})
+
+	t.Run("RejectedBindDoesNotInvokeUpgrade", func(t *testing.T) {
+		t.Parallel()
+
+		var mux ldap.ServeMux
+		mux.HandleBind(func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+			return nil, &ldap.Error{Code: ldap.ResultInvalidCredentials}
+		})
+		mux.HandleDel(func(context.Context, *ldap.DelRequest) error { return nil })
+
+		sess := dialClientSession(t, startServer(t, &ldap.Server{Handler: &mux}))
+		var called bool
+		_, err := sess.BindAndUpgrade(t.Context(), &ldap.BindRequest{
+			Authentication: &ldap.SASLCredentials{Mechanism: "TEST"},
+		}, func(nc net.Conn, _ *ldap.BindResponse) (net.Conn, error) {
+			called = true
+			return nc, nil
+		})
+		var ldapErr *ldap.Error
+		if !errors.As(err, &ldapErr) || ldapErr.Code != ldap.ResultInvalidCredentials {
+			t.Fatalf("BindAndUpgrade() error = %v, want ResultInvalidCredentials", err)
+		}
+		if called {
+			t.Fatal("upgrade callback called on rejected Bind")
+		}
+
+		client := &ldap.Client{Transport: sess}
+		if err := client.Del(t.Context(), &ldap.DelRequest{Entry: "cn=a"}); err != nil {
+			t.Fatalf("Del() after rejected bind error = %v", err)
+		}
+	})
+
+	t.Run("ContextExpiredBeforeUpgradeClosesSession", func(t *testing.T) {
+		t.Parallel()
+
+		var mux ldap.ServeMux
+		mux.HandleBind(func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+			return &ldap.BindResponse{Code: ldap.ResultSuccess}, nil
+		})
+
+		ln := startServer(t, &ldap.Server{Handler: &mux})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		rawConn := &cancelOnReadConn{Conn: ln.dial(t), cancel: cancel}
+		sess, err := ldap.NewClientSession(t.Context(), rawConn, nil)
+		if err != nil {
+			t.Fatalf("NewClientSession() error = %v", err)
+		}
+		defer sess.Close()
+
+		var upgradeCalled bool
+		_, err = sess.BindAndUpgrade(ctx, &ldap.BindRequest{
+			Authentication: &ldap.SASLCredentials{Mechanism: "TEST"},
+		}, func(nc net.Conn, _ *ldap.BindResponse) (net.Conn, error) {
+			upgradeCalled = true
+			return nc, nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("BindAndUpgrade() error = %v, want context.Canceled", err)
+		}
+		if upgradeCalled {
+			t.Fatal("upgrade callback called after ctx expired")
+		}
+		select {
+		case <-sess.Context().Done():
+		default:
+			t.Fatal("session was not closed after ctx expired before upgrade")
+		}
+		if errors.Is(context.Cause(sess.Context()), context.Canceled) {
+			t.Errorf("session close cause = %v, should not leak caller context.Canceled", context.Cause(sess.Context()))
+		}
+	})
+
+	t.Run("UpgradePanicClosesSession", func(t *testing.T) {
+		t.Parallel()
+
+		var mux ldap.ServeMux
+		mux.HandleBind(func(context.Context, *ldap.BindRequest) (*ldap.BindResponse, error) {
+			return &ldap.BindResponse{Code: ldap.ResultSuccess}, nil
+		})
+
+		sess := dialClientSession(t, startServer(t, &ldap.Server{Handler: &mux}))
+		assertPanics(t, func() {
+			_, _ = sess.BindAndUpgrade(t.Context(), &ldap.BindRequest{
+				Authentication: &ldap.SASLCredentials{Mechanism: "TEST"},
+			}, func(net.Conn, *ldap.BindResponse) (net.Conn, error) {
+				panic("upgrade boom")
+			})
+		})
+		select {
+		case <-sess.Context().Done():
+		default:
+			t.Fatal("session was not closed after upgrade panic")
+		}
+	})
+}
+
+type cancelOnReadConn struct {
+	net.Conn
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnReadConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.cancel()
+	}
+	return n, err
+}

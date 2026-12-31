@@ -238,3 +238,26 @@ func assertPanics(t *testing.T, fn func()) {
 	}()
 	fn()
 }
+
+// xorConn wraps a net.Conn and XORs all read and written bytes with mask to
+// simulate a SASL security layer in tests.
+type xorConn struct {
+	net.Conn
+	mask byte
+}
+
+func (c *xorConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	for i := range n {
+		p[i] ^= c.mask
+	}
+	return n, err
+}
+
+func (c *xorConn) Write(p []byte) (int, error) {
+	buf := make([]byte, len(p))
+	for i, b := range p {
+		buf[i] = b ^ c.mask
+	}
+	return c.Conn.Write(buf)
+}

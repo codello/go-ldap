@@ -15,7 +15,7 @@ The client and server APIs follow the patterns of `net/http`.
 ### Core Protocol and Syntax
 
 - **[RFC 4511]** — LDAPv3 Protocol (including StartTLS): Types [`ldap.Client`], [`ldap.Server`], [`ldap.Conn`]
-- **[RFC 4513]** (partial) — [`ldap.AuthzID`] exists, but SASL authentication is not implemented yet.
+- **[RFC 4513]** — Authentication and SASL bind support: Functions [`ldap.ServerSession.UpgradeAfterResponse`], [`ldap.ClientSession.BindAndUpgrade`]
 - **[RFC 4514]** — Distinguished Names: Type [`ldap.DN`]
 - **[RFC 4515]** — Search Filters: Package [`codello.dev/ldap/filter`]
 
@@ -40,6 +40,15 @@ The [`codello.dev/ldap/ext`] package provides common LDAP extended operations:
 - Custom extensions can be implemented by implementing the [`ldap.ExtendedMarshaler`] and [`ldap.ExtendedUnmarshaler`] interfaces
   or by using the generic [`ldap.ExtendedRequest`] type.
 
+### SASL
+
+The [`codello.dev/ldap/sasl`] package provides credential codecs for common SASL mechanisms:
+
+- **[RFC 4422]** (Appendix A) — EXTERNAL: [`sasl.External`]
+- **[RFC 4505]** — ANONYMOUS: [`sasl.Anonymous`]
+- **[RFC 4616]** — PLAIN: [`sasl.Plain`]
+- Other mechanisms (such as GSSAPI or SCRAM) can be driven directly using [`ldap.SASLCredentials`], [`ldap.ServerSession.SASLState`], [`ldap.ServerSession.UpgradeAfterResponse`], and [`ldap.ClientSession.BindAndUpgrade`].
+
 See the [package documentation](https://pkg.go.dev/codello.dev/ldap) for full details.
 
 [RFC 2696]: https://www.rfc-editor.org/rfc/rfc2696
@@ -48,13 +57,17 @@ See the [package documentation](https://pkg.go.dev/codello.dev/ldap) for full de
 [RFC 3672]: https://www.rfc-editor.org/rfc/rfc3672
 [RFC 3909]: https://www.rfc-editor.org/rfc/rfc3909
 [RFC 4370]: https://www.rfc-editor.org/rfc/rfc4370
+[RFC 4422]: https://www.rfc-editor.org/rfc/rfc4422
+[RFC 4505]: https://www.rfc-editor.org/rfc/rfc4505
 [RFC 4513]: https://www.rfc-editor.org/rfc/rfc4513
 [RFC 4514]: https://www.rfc-editor.org/rfc/rfc4514
 [RFC 4515]: https://www.rfc-editor.org/rfc/rfc4515
 [RFC 4532]: https://www.rfc-editor.org/rfc/rfc4532
+[RFC 4616]: https://www.rfc-editor.org/rfc/rfc4616
 [`codello.dev/ldap/filter`]: https://pkg.go.dev/codello.dev/ldap/filter
 [`codello.dev/ldap/control`]: https://pkg.go.dev/codello.dev/ldap/control
 [`codello.dev/ldap/ext`]: https://pkg.go.dev/codello.dev/ldap/ext
+[`codello.dev/ldap/sasl`]: https://pkg.go.dev/codello.dev/ldap/sasl
 [`ldap.Client`]: https://pkg.go.dev/codello.dev/ldap#Client
 [`ldap.Server`]: https://pkg.go.dev/codello.dev/ldap#Server
 [`ldap.Conn`]: https://pkg.go.dev/codello.dev/ldap#Conn
@@ -66,6 +79,10 @@ See the [package documentation](https://pkg.go.dev/codello.dev/ldap) for full de
 [`ldap.ExtendedMarshaler`]: https://pkg.go.dev/codello.dev/ldap#ExtendedMarshaler
 [`ldap.ExtendedUnmarshaler`]: https://pkg.go.dev/codello.dev/ldap#ExtendedUnmarshaler
 [`ldap.ExtendedRequest`]: https://pkg.go.dev/codello.dev/ldap#ExtendedRequest
+[`ldap.SASLCredentials`]: https://pkg.go.dev/codello.dev/ldap#SASLCredentials
+[`ldap.ServerSession.SASLState`]: https://pkg.go.dev/codello.dev/ldap#ServerSession.SASLState
+[`ldap.ServerSession.UpgradeAfterResponse`]: https://pkg.go.dev/codello.dev/ldap#ServerSession.UpgradeAfterResponse
+[`ldap.ClientSession.BindAndUpgrade`]: https://pkg.go.dev/codello.dev/ldap#ClientSession.BindAndUpgrade
 [`control.PagedResults`]: https://pkg.go.dev/codello.dev/ldap/control#PagedResults
 [`control.ManageDsaIT`]: https://pkg.go.dev/codello.dev/ldap/control#ManageDsaIT
 [`control.Subentries`]: https://pkg.go.dev/codello.dev/ldap/control#Subentries
@@ -73,6 +90,9 @@ See the [package documentation](https://pkg.go.dev/codello.dev/ldap) for full de
 [`ext.PasswordModifyRequest`]: https://pkg.go.dev/codello.dev/ldap/ext#PasswordModifyRequest
 [`ext.CancelRequest`]: https://pkg.go.dev/codello.dev/ldap/ext#CancelRequest
 [`ext.WhoAmIRequest`]: https://pkg.go.dev/codello.dev/ldap/ext#WhoAmIRequest
+[`sasl.External`]: https://pkg.go.dev/codello.dev/ldap/sasl#External
+[`sasl.Anonymous`]: https://pkg.go.dev/codello.dev/ldap/sasl#Anonymous
+[`sasl.Plain`]: https://pkg.go.dev/codello.dev/ldap/sasl#Plain
 
 ## Quick Start
 

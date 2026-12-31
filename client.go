@@ -1205,6 +1205,9 @@ func (s *ClientSession) Close() error {
 // s.mu. The returned operation must be released with releaseOperationLocked
 // when all of its responses have been received.
 func (s *ClientSession) allocOperationLocked(ctx context.Context) (*operation, error) {
+	if err := s.closeError(); err != nil {
+		return nil, err
+	}
 	id, err := s.allocIDLocked()
 	if err != nil {
 		return nil, err
@@ -1327,10 +1330,6 @@ func (s *ClientSession) RoundTrip(ctx context.Context, req RequestOp, controls .
 // closes the session.
 func (s *ClientSession) roundTripExclusive(ctx context.Context, req RequestOp, controls []Control, pauseRead bool) (Message, error) {
 	s.mu.Lock()
-	if err := s.closeError(); err != nil {
-		s.mu.Unlock()
-		return Message{}, err
-	}
 	op, err := s.allocOperationLocked(ctx)
 	if err != nil {
 		s.mu.Unlock()
@@ -1371,11 +1370,6 @@ func (s *ClientSession) abandon(r *operation) {
 	s.mu.Lock()
 	if r.isCancel || s.inflight[r.id].op != r {
 		// Cancel operations cannot be abandoned (RFC 3909)
-		s.mu.Unlock()
-		return
-	}
-	if s.ctx.Err() != nil {
-		s.releaseOperationLocked(r)
 		s.mu.Unlock()
 		return
 	}
@@ -1512,10 +1506,6 @@ func (s *ClientSession) writeMessage(ctx context.Context, msg Message) error {
 	}
 	defer s.writeMu.unlock()
 
-	if err := cmp.Or(ctx.Err(), s.closeError()); err != nil {
-		return err
-	}
-
 	rc := s.conn.NetConn()
 
 	afterDone := make(chan struct{})
@@ -1574,6 +1564,47 @@ func (s *ClientSession) SimpleBind(ctx context.Context, dn string, password []by
 // Bind waits for all in-flight operations to complete and blocks new operations
 // until it finishes.
 func (s *ClientSession) Bind(ctx context.Context, req *BindRequest, opts ...RequestOption) (*BindResponse, error) {
+	return s.bind(ctx, req, nil, opts...)
+}
+
+// BindAndUpgrade sends req like [ClientSession.Bind] and upgrades the
+// underlying connection with upgrade on a [ResultSuccess]. The ClientSession
+// blocks new operations until upgrade returns.
+//
+// upgrade is called with the session's current [net.Conn], which may already
+// wrap an earlier security layer. RFC 4513 section 5.2.1.4 requires a
+// subsequent SASL security layer to replace any earlier SASL layer rather than
+// stacking on it, so upgrade must unwrap an earlier SASL wrapper itself if
+// needed.
+//
+// Returning (nil, nil) from upgrade leaves the connection unchanged. If
+// upgrade returns an error, or if ctx expires after the server sends
+// [ResultSuccess], BindAndUpgrade closes the session and returns the error.
+//
+// Both [ResultSuccess] and [ResultSASLBindInProgress] return a nil error. Other
+// LDAP result codes return an [*Error]. upgrade is only called on
+// [ResultSuccess].
+func (s *ClientSession) BindAndUpgrade(
+	ctx context.Context,
+	req *BindRequest,
+	upgrade func(net.Conn, *BindResponse) (net.Conn, error),
+	opts ...RequestOption,
+) (*BindResponse, error) {
+	if upgrade == nil {
+		panic("ldap: nil upgrade function")
+	}
+	return s.bind(ctx, req, upgrade, opts...)
+}
+
+// bind executes a [BindRequest] exclusively. If upgrade is non-nil, incoming
+// reads are paused and on a [ResultSuccess] upgrade is called to replace the
+// session's connection.
+func (s *ClientSession) bind(
+	ctx context.Context,
+	req *BindRequest,
+	upgrade func(net.Conn, *BindResponse) (net.Conn, error),
+	opts ...RequestOption,
+) (*BindResponse, error) {
 	if req == nil {
 		return nil, errors.New("ldap: nil bind request")
 	}
@@ -1589,7 +1620,7 @@ func (s *ClientSession) Bind(ctx context.Context, req *BindRequest, opts ...Requ
 	}
 	defer s.unlockExclusive()
 
-	msg, err := s.roundTripExclusive(ctx, &bindReq, rc.controls, false)
+	msg, err := s.roundTripExclusive(ctx, &bindReq, rc.controls, upgrade != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1602,6 +1633,40 @@ func (s *ClientSession) Bind(ctx context.Context, req *BindRequest, opts ...Requ
 	}
 	if resp.Code != ResultSuccess && resp.Code != ResultSASLBindInProgress {
 		return nil, &Error{Result: resp.Result}
+	}
+	if upgrade == nil || resp.Code != ResultSuccess {
+		return resp, nil
+	}
+
+	if err := s.writeMu.lock(ctx, s.ctx); err != nil {
+		if ctx.Err() != nil {
+			_ = s.terminate(errors.New("ldap: bind upgrade interrupted"))
+			return nil, ctx.Err()
+		}
+		return nil, s.terminate(err)
+	}
+	defer s.writeMu.unlock()
+
+	upgradePanicked := true
+	defer func() {
+		if upgradePanicked {
+			_ = s.terminate(errors.New("ldap: bind upgrade panicked"))
+		}
+	}()
+	upgraded, err := upgrade(s.conn.NetConn(), resp)
+	upgradePanicked = false
+	if err != nil {
+		if ctx.Err() != nil {
+			_ = s.terminate(errors.New("ldap: bind upgrade failed"))
+		} else {
+			_ = s.terminate(err)
+		}
+		return nil, err
+	}
+	if upgraded != nil {
+		if err := s.replaceConn(ctx, upgraded); err != nil {
+			return nil, err
+		}
 	}
 	return resp, nil
 }
@@ -1661,25 +1726,45 @@ func (s *ClientSession) StartTLS(ctx context.Context, cfg *tls.Config, opts ...R
 	}
 	defer s.writeMu.unlock()
 
-	tc := tls.Client(s.conn.NetConn(), cfg)
-	if err := tc.HandshakeContext(ctx); err != nil {
-		_ = tc.Close()
-		if ctx.Err() != nil {
-			_ = s.terminate(errors.New("ldap: StartTLS handshake interrupted"))
-			return err
+	return s.replaceConn(ctx, tls.Client(s.conn.NetConn(), cfg))
+}
+
+// replaceConn installs c as the session's underlying connection, completing
+// any incomplete TLS handshake under ctx and updating the TLS state. Callers
+// must hold s.writeMu while the readLoop is paused.
+func (s *ClientSession) replaceConn(ctx context.Context, c net.Conn) error {
+	cs, hasCS := c.(interface{ ConnectionState() tls.ConnectionState })
+	alreadyHandshaken := hasCS && cs.ConnectionState().HandshakeComplete
+	if hc, ok := c.(interface {
+		HandshakeContext(ctx context.Context) error
+	}); ok && !alreadyHandshaken {
+		if err := hc.HandshakeContext(ctx); err != nil {
+			_ = c.Close()
+			if ctx.Err() != nil {
+				_ = s.terminate(errors.New("ldap: handshake interrupted"))
+				return err
+			}
+			return s.terminate(err)
 		}
-		return s.terminate(err)
 	}
 
-	tlsState := tc.ConnectionState()
+	var tlsState *tls.ConnectionState
+	if hasCS {
+		if st := cs.ConnectionState(); st.HandshakeComplete {
+			tlsState = &st
+		}
+	}
+
 	s.mu.Lock()
 	if err := s.closeError(); err != nil {
 		s.mu.Unlock()
-		_ = tc.Close()
+		_ = c.Close()
 		return err
 	}
-	s.conn.reset(tc)
-	s.tlsState = &tlsState
+	s.conn.reset(c)
+	if tlsState != nil {
+		s.tlsState = tlsState
+	}
 	s.mu.Unlock()
 	return nil
 }

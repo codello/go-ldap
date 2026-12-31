@@ -110,8 +110,9 @@ func WriteResult(w ResponseWriter, op ProtocolOp, res Result, controls ...Contro
 type contextKey int
 
 const (
-	sessionContextKey contextKey = iota
-	serverContextKey
+	sessionContextKey     contextKey = iota // *ServerSession
+	serverContextKey                        // *Server
+	syncRequestContextKey                   // *sessionRequest (synchronous requests expecting a response)
 )
 
 // SessionFromContext returns the [*ServerSession] stored in ctx, or nil if none
@@ -655,9 +656,10 @@ type sessionRequest struct {
 
 	// Guarded by sess.mu.
 	state      sessionRequestState
-	cancelable bool          // is this request cancelable (RFC 3909)
-	canceled   bool          // a final response with ResultCanceled was written
-	done       chan struct{} // closed once on final write, abandon, or finish
+	cancelable bool                             // is this request cancelable (RFC 3909)
+	canceled   bool                             // a final response with ResultCanceled was written
+	done       chan struct{}                    // closed once on final write, abandon, or finish
+	upgrade    func(net.Conn) (net.Conn, error) // scheduled via UpgradeAfterResponse
 }
 
 // signalDoneLocked closes r.done if a [ServerSession.Cancel] waiter is
@@ -708,21 +710,38 @@ func (r *sessionRequest) WriteResponse(resp ResponseOp, controls ...Control) err
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if _, ok := errors.AsType[*EncodeError](err); !ok {
-		// transport error, consider the request finished
-		if err == nil {
-			r.canceled = code == ResultCanceled
+	if _, ok := errors.AsType[*EncodeError](err); ok {
+		// encode error, no bytes were written so we roll back the request state
+		if r.state == sessionReqResponded {
+			r.state = prevState
+			if wasInFlight && s.inflight[r.id] == nil {
+				s.inflight[r.id] = r
+			}
 		}
-		r.signalDoneLocked()
+		s.mu.Unlock()
 		return err
 	}
-	// encode errror, no bytes were written so we roll back the request state
-	if r.state == sessionReqResponded {
-		r.state = prevState
-		if wasInFlight && s.inflight[r.id] == nil {
-			s.inflight[r.id] = r
+	// transport error or success, consider the request finished
+	var upgrade func(net.Conn) (net.Conn, error)
+	if err == nil {
+		r.canceled = code == ResultCanceled
+		if code == ResultSuccess {
+			upgrade = r.upgrade
+		}
+	}
+	r.upgrade = nil
+	r.signalDoneLocked()
+	s.mu.Unlock()
+
+	if upgrade != nil {
+		if upgradeErr := s.upgradeLocked(upgrade); upgradeErr != nil {
+			s.server.logger().ErrorContext(s.ctx, "ldap: session upgrade failed",
+				"remote", s.remoteAddr,
+				"messageID", r.id,
+				"err", upgradeErr,
+			)
+			_ = s.Close()
+			return upgradeErr
 		}
 	}
 	return err
@@ -750,15 +769,17 @@ type ServerSession struct {
 	conn    Conn // writes are guarded by writeMu
 
 	// session state, guarded by mu
-	mu       sync.Mutex
-	state    sessionState
-	phase    readPhase
-	tlsState *tls.ConnectionState
-	hsCancel context.CancelCauseFunc
-	peek     *peekConn // swapped only under both writeMu and mu
-	authzID  AuthzID
-	inflight map[MessageID]*sessionRequest
-	handlers waitCounter
+	mu        sync.Mutex
+	state     sessionState
+	phase     readPhase
+	tlsState  *tls.ConnectionState
+	hsCancel  context.CancelCauseFunc
+	peek      *peekConn // swapped only under both writeMu and mu
+	authzID   AuthzID
+	saslMech  string
+	saslState any
+	inflight  map[MessageID]*sessionRequest
+	handlers  waitCounter
 }
 
 // newSession initializes a [ServerSession] over rawConn.
@@ -914,6 +935,12 @@ func (s *ServerSession) serve() {
 		reqCtx, reqCancel := context.WithCancelCause(ctx)
 		req := &sessionRequest{sess: s, id: msg.ID, cancelCtx: reqCancel, cancelable: cancelable}
 		if synchronous {
+			switch msg.Op.(type) {
+			case *UnbindRequest, *AbandonRequest:
+				// Let UpgradeAfterResponse panic for requests without a response
+			default:
+				reqCtx = context.WithValue(reqCtx, syncRequestContextKey, req)
+			}
 			s.phase = phaseSync
 			s.mu.Unlock()
 			s.invokeHandler(reqCtx, req, msg)
@@ -1153,6 +1180,30 @@ func (s *ServerSession) SetAuthzID(id AuthzID) {
 	s.mu.Unlock()
 }
 
+// SASLState returns the in-progress SASL bind mechanism name and state, or
+// ("", nil) if no multi-step SASL bind is in progress.
+func (s *ServerSession) SASLState() (mechanism string, state any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saslMech, s.saslState
+}
+
+// SetSASLState records or clears the in-progress SASL bind state for s. Closing
+// the session also clears the state. Callers should only call SetSASLState
+// during a synchronous [BindRequest] and are responsible for releasing any
+// resources held by state.
+func (s *ServerSession) SetSASLState(mechanism string, state any) {
+	s.mu.Lock()
+	if mechanism == "" || state == nil || s.state == sessionClosed {
+		s.saslMech = ""
+		s.saslState = nil
+	} else {
+		s.saslMech = mechanism
+		s.saslState = state
+	}
+	s.mu.Unlock()
+}
+
 // InFlight returns the number of asynchronous requests currently in progress
 // on the session.
 func (s *ServerSession) InFlight() int {
@@ -1292,28 +1343,60 @@ func (s *ServerSession) WaitHandlers(ctx context.Context) error {
 	}
 }
 
-// Upgrade replaces the underlying [net.Conn] with the connection returned by
-// fn, for example to negotiate StartTLS or a SASL security layer. It must be
-// called during a synchronous request.
+// UpgradeAfterResponse schedules fn to replace the underlying [net.Conn]
+// immediately after the next final [ResultSuccess] response is sent. If the
+// upgrade fails, the session is closed and [ResponseWriter.WriteResponse]
+// returns the error. UpgradeAfterResponse is only valid inside a request
+// handler for a [Server.Synchronous] request.
 //
-// If fn returns a TLS connection whose handshake is not complete and that
-// implements HandshakeContext(context.Context) error, Upgrade completes the
-// handshake under [Limits.ReadTimeout] and records the state for
-// [ServerSession.TLSConnectionState]. Custom TLS wrappers without
-// HandshakeContext must complete the handshake before returning from fn. If fn
-// returns an error or a nil connection, or if the handshake fails, Upgrade
-// closes the session.
+// fn receives the session's current connection, which may already wrap an
+// earlier security layer. Per RFC 4513 section 5.2.1.4, a subsequent SASL
+// security layer replaces any earlier SASL layer rather than stacking on it, so
+// fn must unwrap an earlier SASL wrapper itself if needed.
 //
-// Upgrade does not wait for running request handlers. Callers should call
-// [ServerSession.WaitHandlers] first if required. Upgrade panics if fn is nil.
-func (s *ServerSession) Upgrade(fn func(net.Conn) (net.Conn, error)) error {
+// If fn returns a TLS connection whose handshake is not complete, the handshake
+// is completed under [Limits.ReadTimeout] and its state is recorded for
+// [ServerSession.TLSConnectionState]. Custom TLS wrappers must complete the
+// handshake before returning from fn.
+//
+// UpgradeAfterResponse does nothing if the session is already closed. It panics
+// if fn is nil, if ctx does not belong to a valid request on s, if the final
+// response has already been written, or if another upgrade is already
+// scheduled.
+//
+// Note that synchronous requests are not guaranteed to be exclusive. There may
+// still be in-flight requests when the handler is called. To perform a
+// connection upgrade, call [ServerSession.WaitHandlers] first to ensure no
+// other handlers are running.
+func (s *ServerSession) UpgradeAfterResponse(ctx context.Context, fn func(net.Conn) (net.Conn, error)) {
 	if fn == nil {
 		panic("ldap: nil upgrade function")
 	}
+	req, ok := ctx.Value(syncRequestContextKey).(*sessionRequest)
+	if !ok || req == nil {
+		panic("ldap: upgrade requires synchronous request")
+	}
+	if req.sess != s {
+		panic("ldap: request does not belong to session")
+	}
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state == sessionClosed {
+		return
+	}
+	if req.state != sessionReqActive {
+		panic("ldap: response already written")
+	}
+	if req.upgrade != nil {
+		panic("ldap: upgrade already scheduled")
+	}
+	req.upgrade = fn
+}
 
+// upgradeLocked replaces the underlying [net.Conn] using fn. Callers must hold
+// s.writeMu.
+func (s *ServerSession) upgradeLocked(fn func(net.Conn) (net.Conn, error)) error {
 	s.mu.Lock()
 	if s.state == sessionClosed {
 		s.mu.Unlock()
@@ -1406,6 +1489,8 @@ func (s *ServerSession) Close() error {
 		return nil
 	}
 	s.state = sessionClosed
+	s.saslMech = ""
+	s.saslState = nil
 	s.mu.Unlock()
 
 	s.cancel(ErrSessionClosed)
